@@ -678,11 +678,8 @@ async function exportAfterSheet(photoId, before) {
   if (!directExport) return null;
   const place = exportPlace(workspace, photoId);
   if (!place) return false;
-  let ok = true;
+  let ok = await writeMeasurementFile(place);
   const m = place.measurement;
-  try {
-    if (hasMeasurementValues(m)) await writeJson(place.data, measurementJson(place.photoName, secondaryName(workspace, m), place.roomName, m));
-  } catch (error) { console.error(error); ok = false; }
   try {
     if (hasCameraValues(m) || hasCameraValues(before)) await writeJson(place.camera, cameraJson(place.photoName, place.roomName, m));
   } catch (error) { console.error(error); ok = false; }
@@ -917,10 +914,10 @@ function captureRoom(next, prepared) {
   return room;
 }
 
-// Entwurf des Projektraums für die nächste Aufnahme (Android saveProjectRoom); F1/F4/F5 nur bis zur Aufnahme.
-function storeCaptureValues(room, prepared, keepCamera) {
+// Entwurf des Projektraums für die nächste Aufnahme (Android saveProjectRoom); F1/F4/F5 gehören dem Foto.
+function storeCaptureValues(room, prepared) {
   Object.assign(room, prepared.values);
-  for (const key of cameraFields) room[key] = keepCamera ? prepared.camera[key] : null;
+  for (const key of cameraFields) room[key] = null;
   room.draftUpdatedAt = room.updatedAt = new Date().toISOString();
 }
 
@@ -962,19 +959,6 @@ function checkCaptureCamera() {
   }).then(render);
 }
 
-function saveCaptureValues() {
-  if (busy) return;
-  const prepared = prepareCaptureData();
-  if (!prepared) return;
-  run(async () => {
-    try {
-      const next = structuredClone(workspace), room = captureRoom(next, prepared);
-      storeCaptureValues(room, prepared, true);
-      workspace = await writeWorkspace(db, next);
-      capture.status = 'Messwerte im Projektraum gespeichert.';
-    } catch (error) { capture.status = storageError(error); }
-  }).then(render);
-}
 
 function shootCapture() {
   if (busy) return;
@@ -989,7 +973,7 @@ function shootCapture() {
       // Raum, Raumwerte und Foto in einem Schreibvorgang: bei Fehlern entsteht kein leerer Raum.
       const next = structuredClone(workspace), room = captureRoom(next, prepared);
       // Android: Entwurf nur im Projektraum; die Werte (mit F1/F4/F5) gehören dem Foto.
-      if (prepared.hasValues && prepared.projectId) storeCaptureValues(room, prepared, false);
+      if (prepared.hasValues && prepared.projectId) storeCaptureValues(room, prepared);
       const now = Date.now(), capturedAt = new Date(now).toISOString();
       // Dateiname wie Android: theta_<Zeitstempel in ms>.jpg
       const photo = { id: uid(), name: `theta_${now}.jpg`, type: file.type || 'image/jpeg', size: file.size, data: file,
@@ -1062,7 +1046,17 @@ async function autoExportCapture(photoId, file) {
     try { await writeJson(place.camera, cameraJson(place.photoName, place.roomName, place.measurement)); }
     catch (error) { console.error(error); ok = false; }
   }
+  // Abweichung von Android auf Wunsch des Nutzers: messdaten.json gleich mit der Aufnahme schreiben.
+  if (!(await writeMeasurementFile(place))) ok = false;
   return ok;
+}
+
+// messdaten.json des Fotos in seinen Raumordner (gleiche Bedingung und gleicher Inhalt wie beim Gesamt-Export).
+async function writeMeasurementFile(place) {
+  const m = place.measurement;
+  if (!hasMeasurementValues(m)) return true;
+  try { await writeJson(place.data, measurementJson(place.photoName, secondaryName(workspace, m), place.roomName, m)); return true; }
+  catch (error) { console.error(error); return false; }
 }
 
 // Fotos der Seite: mit Projekt alle Fotos des Projekts, bei einem bisherigen Raum dessen Fotos,
@@ -1101,8 +1095,6 @@ function renameCaptureRoom(photoId, value) {
 
 function bindCapture(entries, token) {
   const main = $('#main');
-  const saveButton = main.querySelector('[data-capture-save]');
-  const updateSave = () => { if (saveButton) saveButton.disabled = busy || !capture.fields.some(value => value.trim()); };
   const fieldInputs = [...main.querySelectorAll('[data-capture-field]')];
   // Nur gezielt Werte setzen, nie neu zeichnen: Fokus und Bildschirmtastatur bleiben erhalten.
   const roomInput = main.querySelector('#capture-room');
@@ -1111,13 +1103,11 @@ function bindCapture(entries, token) {
     if (!sameName(value, capture.roomName)) {
       capture.fields = fieldsForRoom(captureProject(), value);
       for (const input of fieldInputs) input.value = capture.fields[Number(input.dataset.captureField)];
-      updateSave();
     }
     capture.roomName = value;
   });
   for (const input of fieldInputs) input.addEventListener('input', () => {
     capture.fields[Number(input.dataset.captureField)] = input.value;
-    updateSave();
   });
   const more = main.querySelector('[data-capture-more]');
   more.onclick = () => {
@@ -1139,7 +1129,6 @@ function bindCapture(entries, token) {
     exportStatus = '';
     viewer = null; sheet = null; page = 'export'; render(); window.scrollTo(0, 0);
   };
-  if (saveButton) saveButton.onclick = saveCaptureValues;
   main.querySelector('[data-capture-check]').onclick = checkCaptureCamera;
   main.querySelector('[data-capture-shoot]').onclick = shootCapture;
   for (const entry of entries) {

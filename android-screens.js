@@ -25,7 +25,6 @@ function captureScreen(capture, selected, entries) {
     ${row([0, 1, 2])}
     <button class="text-button" type="button" data-capture-more aria-expanded="${capture.more}" aria-controls="capture-more">${capture.more ? 'Weitere Messwerte ausblenden' : 'Weitere Messwerte'}</button>
     <div id="capture-more" ${capture.more ? '' : 'hidden'}>${[3, 4, 5, 6, 7].map(input).join('')}${row([8, 9, 10])}<p class="help-text" style="margin:0">F1: Rohboden bis Mitte der Kameralinse.</p><p class="help-text" style="margin:0">F4 und F5: Seitliche Masse von der Rückwand.</p></div>
-    ${selected ? `<div class="editor-actions"><button class="secondary-button" type="button" data-capture-save ${capture.fields.some(value => value.trim()) ? '' : 'disabled'}>Messwerte speichern</button></div>` : ''}
     <p data-capture-count>${count ? `${count} gespeicherte Aufnahme${count === 1 ? '' : 'n'}` : 'Noch keine gespeicherten Aufnahmen'}</p>
     <p id="capture-status" role="status" style="white-space:pre-line">${escape(capture.status)}</p>
     <div class="dashboard-actions"><button class="primary-button" type="button" data-capture-check>THETA prüfen</button><button class="primary-button" type="button" data-capture-shoot>Foto aufnehmen</button></div>
