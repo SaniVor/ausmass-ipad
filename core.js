@@ -191,13 +191,7 @@ export function newRoom(roomName) {
 
 export const emptyMeasurement = () => cleanMeasurement({}, new Set(), '');
 
-// Unzulässige Zeichen wie Android ersetzen (zusätzlich «\», das in iPad-Pfaden nicht vorkommen darf).
-export function safePathPart(value) {
-  return String(value).trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim().replace(/^\.+$/, '_') || 'Ohne Raumname';
-}
 
-// Android exportFolder: «<Projekt(22)> – <Raum(22)> [Kennung]».
-export const exportFolder = (project, room) => `${project.name.slice(0, 22)} – ${room.name.slice(0, 22)} [${room.id}]`;
 const withoutExtension = fileName => { const dot = fileName.lastIndexOf('.'); return dot >= 0 ? fileName.slice(0, dot) : fileName; };
 const cameraOf = m => ({ f1Mm: m.f1Mm ?? null, f4Mm: m.f4Mm ?? null, f5Mm: m.f5Mm ?? null });
 
@@ -216,42 +210,78 @@ export function measurementJson(photoName, secondaryName, roomName, m) {
 
 export const cameraJson = (photoName, roomName, m) => ({ schemaVersion: 1, photo: photoName, roomName, cameraPosition: cameraOf(m) });
 
-// Lage eines Fotos für den Export: Projektordner oder (ohne Projekt) der Raumname.
-export function exportPlace(workspace, photoId) {
+// Ordnername für Projekt bzw. Raum (Wunsch des Nutzers, abweichend von Android): unzulässige Zeichen → «_»,
+// Leerzeichen und Punkte am Anfang und Ende entfernen, höchstens 100 Zeichen, leer → «_». Die Namen in der App bleiben.
+export function folderName(value) {
+  const clean = text => text.replace(/^[\s.]+|[\s.]+$/g, '');
+  const cleaned = clean(String(value).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/\s+/g, ' '));
+  return clean(cleaned.slice(0, 100)) || '_';
+}
+export const NO_PROJECT_FOLDER = 'Ohne Projekt';
+
+// Eindeutige Ordnernamen in Anlagereihenfolge: Doppelte (ohne Gross-/Kleinschreibung) erhalten « (2)», « (3)» …
+function uniqueFolders(entries, reserved = []) {
+  const used = new Set(reserved.map(entry => entry.toLowerCase())), result = new Map();
+  for (const [key, label] of entries) {
+    const base = folderName(label);
+    let folder = base;
+    for (let n = 2; used.has(folder.toLowerCase()); n++) folder = `${base} (${n})`;
+    used.add(folder.toLowerCase());
+    result.set(key, folder);
+  }
+  return result;
+}
+
+// Zielordner aller Räume: «Ausmass/<Projekt>/<Raum>»; Räume ohne Projekt unter «Ausmass/Ohne Projekt/<Raum>».
+export function exportFolders(workspace) {
+  const userProjects = workspace.projects.filter(project => project.id !== DETACHED_ID && project.id !== TRASH_ID);
+  const projectFolders = uniqueFolders(userProjects.map(project => [project.id, project.name]), [NO_PROJECT_FOLDER]);
+  projectFolders.set(DETACHED_ID, NO_PROJECT_FOLDER);
+  const rooms = new Map();
+  for (const project of workspace.projects) {
+    if (!projectFolders.has(project.id)) continue;
+    const roomFolders = uniqueFolders(project.rooms.map(room => [room.id, room.name]));
+    for (const room of project.rooms) rooms.set(room.id, `Ausmass/${projectFolders.get(project.id)}/${roomFolders.get(room.id)}`);
+  }
+  return rooms;
+}
+
+// Lage eines Fotos für den Export (Pfade relativ zum Raumordner wie bei Android).
+export function exportPlace(workspace, photoId, folders = exportFolders(workspace)) {
   for (const project of workspace.projects) {
     const room = project.rooms.find(entry => entry.photoIds.includes(photoId));
-    if (!room) continue;
-    const folder = project.id === DETACHED_ID ? null : exportFolder(project, room);
+    if (!room || !folders.has(room.id)) continue;
+    const legacy = project.id === DETACHED_ID, folder = folders.get(room.id);
     // Dateinamen importierter Bilder ebenfalls bereinigen (Android-Namen theta_<ms>.jpg bleiben unverändert).
     const nameOf = id => (workspace.photoIndex[id]?.name || `${id}.jpg`).replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '_');
-    // Fotos im selben Zielordner mit gleichem Dateinamen (z. B. zurückgesetzter Kamerazähler) erhalten die Kennung angehängt.
-    const neighbours = folder != null ? room.photoIds : project.rooms.filter(entry => entry.name === room.name).flatMap(entry => entry.photoIds);
-    const clash = neighbours.some(id => id !== photoId && nameOf(id).toLowerCase() === nameOf(photoId).toLowerCase());
+    // Fotos im selben Raumordner mit gleichem Dateinamen (z. B. zurückgesetzter Kamerazähler) erhalten die Kennung angehängt.
+    const clash = room.photoIds.some(id => id !== photoId && nameOf(id).toLowerCase() === nameOf(photoId).toLowerCase());
     const photoName = clash ? `${withoutExtension(nameOf(photoId))}_${photoId.slice(0, 8)}${nameOf(photoId).slice(withoutExtension(nameOf(photoId)).length)}` : nameOf(photoId);
     const stored = workspace.photoMeasurements[photoId] ?? emptyMeasurement();
-    const roomName = folder != null || !stored.roomName.trim() ? room.name : stored.roomName;
-    return { project, room, folder, photoName, measurement: stored, roomName,
-      original: `Ausmass/${safePathPart(folder ?? room.name)}/Originale/${photoName}`,
-      camera: `Ausmass/${safePathPart(folder ?? roomName)}/${withoutExtension(photoName)}-kameraposition.json`,
-      data: `Ausmass/${safePathPart(folder ?? roomName)}/messdaten.json` };
+    const roomName = !legacy || !stored.roomName.trim() ? room.name : stored.roomName;
+    return { project, room, legacy, folder, photoName, measurement: stored, roomName,
+      original: `${folder}/Originale/${photoName}`,
+      camera: `${folder}/${withoutExtension(photoName)}-kameraposition.json`,
+      data: `${folder}/messdaten.json` };
   }
   return null;
 }
 
-export const secondaryName = (workspace, m) => m.secondaryPhotoId ? exportPlace(workspace, m.secondaryPhotoId)?.photoName ?? null : null;
+export const secondaryName = (workspace, m, folders) => m.secondaryPhotoId ? exportPlace(workspace, m.secondaryPhotoId, folders)?.photoName ?? null : null;
 
-// Android exportAllExistingData: Originale (ohne Papierkorb), kameraposition.json je Foto mit Werten,
+// Wie Android exportAllExistingData: Originale (ohne Papierkorb), kameraposition.json je Foto mit Werten,
 // messdaten.json ohne Projekt je Foto (letztes gewinnt), im Projekt die jüngsten Messdaten je Raumordner.
 export function planExport(workspace, newestFirst) {
   const trashed = new Set(workspace.trashedPhotoIds), originals = [], files = new Map(), latest = new Map();
+  const folders = exportFolders(workspace);
   for (const photoId of newestFirst) {
-    const place = exportPlace(workspace, photoId);
+    const place = exportPlace(workspace, photoId, folders);
     if (!place) continue;
     const m = place.measurement;
     if (!trashed.has(photoId)) originals.push({ photoId, path: place.original });
     if (hasCameraValues(m)) files.set(place.camera, cameraJson(place.photoName, place.roomName, m));
-    if (place.folder == null) {
-      if (hasMeasurementValues(m)) files.set(place.data, measurementJson(place.photoName, secondaryName(workspace, m), place.roomName, m));
+    if (place.legacy) {
+      if (hasMeasurementValues(m)) files.set(place.data, measurementJson(place.photoName, secondaryName(workspace, m, folders), place.roomName, m));
     } else {
       const time = m.updatedAt ? Date.parse(m.updatedAt) : 0, previous = latest.get(place.folder);
       if (!previous || time > previous.time) latest.set(place.folder, { place, time });
@@ -259,7 +289,7 @@ export function planExport(workspace, newestFirst) {
   }
   for (const { place } of latest.values()) {
     const m = place.measurement;
-    if (hasMeasurementValues(m)) files.set(place.data, measurementJson(place.photoName, secondaryName(workspace, m), place.roomName, m));
+    if (hasMeasurementValues(m)) files.set(place.data, measurementJson(place.photoName, secondaryName(workspace, m, folders), place.roomName, m));
   }
   return { originals, files };
 }

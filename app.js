@@ -1014,10 +1014,12 @@ async function writeBlob(path, blob) {
 
 const writeJson = (path, value) => directExport.write(path, toBase64(jsonBytes(value)), false);
 
-async function rememberExports(keys) {
-  if (!keys.length) return;
+// current (Gesamt-Export): veraltete Verlaufseinträge entfernen, deren Zielpfad es nicht mehr gibt.
+async function rememberExports(keys, current = null) {
+  const kept = current ? workspace.exportHistory.filter(key => current.has(key)) : workspace.exportHistory;
+  if (!keys.length && kept.length === workspace.exportHistory.length) return;
   const next = structuredClone(workspace);
-  next.exportHistory = [...new Set([...next.exportHistory, ...keys])];
+  next.exportHistory = [...new Set([...kept, ...keys])];
   workspace = await writeWorkspace(db, next);
 }
 
@@ -1288,7 +1290,7 @@ function exportDirect() {
     for (const [path, value] of plan.files) {
       try { await writeJson(path, value); } catch (error) { console.error(error); failed++; }
     }
-    try { await rememberExports(pending); } catch (error) { console.error(error); failed++; }
+    try { await rememberExports(pending, currentExportKeys(plan)); } catch (error) { console.error(error); failed++; }
     exportStatus = `Export abgeschlossen: ${exported} Bilder neu · ${skipped} bereits exportiert · ${failed} Fehler`;
     diagnose(exportStatus);
   }).then(render);
@@ -1296,6 +1298,8 @@ function exportDirect() {
 
 // Exportverlauf je Foto und Zielpfad (Android PhotoExportHistory: neuer Pfad = neuer Export).
 const exportKey = (photoId, path) => JSON.stringify(['android-export', photoId, path]);
+// Nur Einträge für die aktuellen Zielpfade behalten: alte Ordnerstrukturen oder umbenannte Räume blähen den Verlauf nicht auf.
+const currentExportKeys = plan => new Set(plan.originals.map(({ photoId, path }) => exportKey(photoId, path)));
 const jsonBytes = value => new TextEncoder().encode(JSON.stringify(value, null, 2));
 
 // Ohne native Brücke: dieselben Ordner und Dateien wie Android, gesammelt in einer ZIP-Datei.
@@ -1321,7 +1325,7 @@ async function exportIncremental() {
     if(pending.length){
       const mark=document.createElement('button');mark.className='primary-button';mark.textContent='ZIP gespeichert – Export merken';
       mark.onclick=()=>run(async()=>{
-        const next=structuredClone(workspace);next.exportHistory=[...new Set([...next.exportHistory,...pending])];
+        const next=structuredClone(workspace), current=currentExportKeys(plan);next.exportHistory=[...new Set([...next.exportHistory.filter(key=>current.has(key)),...pending])];
         workspace=await writeWorkspace(db,next);mark.remove();
         $('#export-summary').textContent=`Export bestätigt. ${pending.length} Bilder werden beim nächsten Export übersprungen.`;
       });

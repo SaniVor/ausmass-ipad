@@ -135,7 +135,7 @@ function sheetScreen(view) {
     <p class="help-text" style="margin:0">F1: Rohboden bis Mitte der Kameralinse.</p><p class="help-text" style="margin:0">F4 und F5: Seitliche Masse von der Rückwand.</p>
     <section class="card"><h3 class="sheet-subtitle">Messregeln</h3><p>• Referenz bevorzugt Dusche-/Badewannenseite.</p><p>• Bei schräger Referenzseite wird von der geraden Wand gemessen.</p><p>• Aussparung direkt an Seitenwand: nur Grösse.</p><p>• Freie Aussparung: Grösse plus Distanz.</p><p>• Kritische Sanitärpunkte: Ziel besser als ±5 mm.</p></section>
     <button type="button" class="primary-button wide-button" data-sheet-save>Ausmassdaten speichern</button>${status}
-    <p class="help-text">Hinweis: V2.5 exportiert zusätzlich messdaten.json mit den gespeicherten Eingabewerten. Bilder und Messdaten liegen gemeinsam unter Download/Ausmass/&lt;Raum&gt;/.</p></div>`;
+    <p class="help-text">Hinweis: V2.5 exportiert zusätzlich messdaten.json mit den gespeicherten Eingabewerten. Bilder und Messdaten liegen gemeinsam unter Ausmass/&lt;Projekt&gt;/&lt;Raum&gt;/.</p></div>`;
 }
 
 // Android SectionScreen: Titel links, Zurück-Link rechts.
@@ -164,8 +164,8 @@ function thetaScreen(view) {
 }
 
 function exportScreen(view) {
-  const text = view.direct ? 'Neue Originalbilder und aktuelle Messdaten in «Dateien» › «Ausmass Komplett» › «Ausmass» speichern.'
-    : 'Neue Originalbilder und aktuelle Messdaten als ZIP-Datei speichern (Ordner wie Ausmass/…). Nach dem Speichern den Export bestätigen.';
+  const text = view.direct ? 'Neue Originalbilder und aktuelle Messdaten in «Dateien» › «Ausmass Komplett» › «Ausmass» › Projekt › Raum speichern.'
+    : 'Neue Originalbilder und aktuelle Messdaten als ZIP-Datei speichern (Ordner Ausmass/<Projekt>/<Raum>/…). Nach dem Speichern den Export bestätigen.'.replace(/</g, '&lt;').replace(/>/g, '&gt;');
   return `${sectionHeader('Export', view.backLabel, 'data-export-back')}<p>${text}</p>
     <div class="editor-actions"><button type="button" id="export-incremental" class="primary-button">Neue Bilder + aktuelle Messdaten exportieren</button></div>
     <p data-export-status ${view.status ? '' : 'hidden'}>${escape(view.status)}</p><p id="export-summary" role="status"></p><div id="export-result"></div>
