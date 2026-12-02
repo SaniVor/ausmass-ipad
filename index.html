@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="de-CH">
+<head>
+  <meta charset="utf-8">
+  <meta name="ausmass-app" content="offline-shell">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#183d35">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Ausmass">
+  <meta name="description" content="Räume, Masse und Baustellenfotos. Auf deinem Gerät, auch ohne Internet.">
+  <title>Ausmass · Deine Baustelle im Überblick</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Zum Raum</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Projekte und Räume">
+      <a class="brand" href="./" aria-label="Ausmass Startseite"><img src="./icon.svg" width="42" height="42" alt=""><span>Ausmass<small>BAUSTELLE & DOKUMENTATION</small></span></a>
+      <nav class="app-navigation" aria-label="App-Bereiche"><button data-page="dashboard">Dashboard</button><button data-page="projects">Projekte</button><button data-page="all-photos">Galerie</button><button data-page="measurements">Messungen</button><button data-page="theta">THETA-Status</button><button data-page="export">Export</button><button data-page="settings">Einstellungen / Diagnose</button></nav>
+      <div class="sidebar-heading"><span>DEINE PROJEKTE</span><button id="add-project" class="icon-button" title="Neues Projekt" aria-label="Neues Projekt">+</button></div>
+      <label class="sr-only" for="project-select">Aktuelles Projekt</label>
+      <select id="project-select" disabled><option>Noch kein Projekt</option></select>
+      <div class="room-heading"><h2>Räume <span id="room-count">0</span></h2><button id="add-room" class="subtle-button" disabled>+ Raum</button></div>
+      <nav id="room-list" aria-label="Räume"><p class="sidebar-empty">Hier finden deine Räume ihren Platz.</p></nav>
+      <div class="sidebar-bottom">
+        <div class="local-note"><span class="local-dot"></span><div><strong>Bleibt auf deinem Gerät</strong><p>Lokale Daten. Keine Cloud-Datenbank.</p></div></div>
+        <button id="open-backup" class="sidebar-action"><span aria-hidden="true">↗</span> Sichern & wiederherstellen</button>
+        <button id="open-help" class="sidebar-action"><span aria-hidden="true">⊕</span> Auf dem iPad installieren</button>
+        <small class="version">AUSMASS IPAD · V0.4.0</small>
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar"><span class="eyebrow">AUSMASS · IPAD</span><div class="status-group"><span id="offline-status" class="status" role="status">Offline wird vorbereitet …</span><button id="update-app" class="text-button" hidden>Update laden</button></div></header>
+      <main id="main" tabindex="-1" aria-busy="true"><div class="loading">Deine Baustelle wird geöffnet …</div></main>
+      <footer class="workspace-footer"><span>Projekt → Raum → Aufnahmen → Messdaten → Export</span><span>EINGABE IN ZENTIMETERN</span></footer>
+    </div>
+  </div>
+  <div id="notice" role="status" class="notice" hidden></div>
+  <dialog id="name-dialog" aria-labelledby="name-title">
+    <form id="name-form"><div class="dialog-heading"><h2 id="name-title">Neues Projekt</h2><button type="button" class="close-dialog icon-button" aria-label="Schliessen">×</button></div><label id="name-label" for="entry-name">Projektname</label><input id="entry-name" name="name" required maxlength="200" autocomplete="off" placeholder="z. B. Umbau Seestrasse"><p id="name-error" class="error" role="alert"></p><div class="dialog-actions"><button type="button" class="close-dialog secondary-button">Abbrechen</button><button type="submit" class="primary-button">Anlegen</button></div></form>
+  </dialog>
+  <dialog id="move-dialog" aria-labelledby="move-title">
+    <form id="move-form">
+      <div class="dialog-heading"><h2 id="move-title">In Projekt verschieben</h2><button type="button" class="close-dialog icon-button" aria-label="Schliessen">×</button></div>
+      <p id="move-summary"></p><label for="move-target">Zielprojekt</label><select id="move-target" required></select>
+      <p id="move-error" class="error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="close-dialog secondary-button">Abbrechen</button><button class="primary-button" type="submit">Verschieben</button></div>
+    </form>
+  </dialog>
+  <dialog id="photo-actions" aria-labelledby="photo-actions-title">
+    <form id="photo-name-form">
+      <div class="dialog-heading"><h2 id="photo-actions-title">Foto bearbeiten</h2><button type="button" class="close-dialog icon-button" aria-label="Schliessen">×</button></div>
+      <label for="photo-name">Dateiname</label><input id="photo-name" required maxlength="500"><div class="android-dimensions"><div><label for="photo-f1Mm">F1 (cm)</label><input id="photo-f1Mm" inputmode="decimal"></div><div><label for="photo-f4Mm">F4 (cm)</label><input id="photo-f4Mm" inputmode="decimal"></div><div><label for="photo-f5Mm">F5 (cm)</label><input id="photo-f5Mm" inputmode="decimal"></div></div><p class="help-text">F1: Rohboden bis Mitte Kameralinse. F4 und F5: Seitliche Masse von der Rückwand.</p>
+      <p id="photo-action-error" class="error" role="alert"></p>
+      <div class="dialog-actions"><button id="photo-move" class="secondary-button" type="button">In Projekt verschieben</button><button id="photo-trash" class="secondary-button" type="button">Löschen</button><button class="primary-button" type="submit">Speichern</button></div>
+    </form>
+  </dialog>
+  <dialog id="backup-dialog" aria-labelledby="backup-title">
+    <div class="dialog-heading"><h2 id="backup-title">Deine Daten. Gut gesichert.</h2><button class="close-dialog icon-button" aria-label="Schliessen">×</button></div>
+    <p>Eine vollständige Sicherung enthält alle Projekte, Masse, Notizen und Originalbilder.</p>
+    <div class="backup-card"><strong>Vollständige Sicherung</strong><span id="backup-summary">Noch keine Daten</span><button id="export-backup" class="primary-button">Sicherung erstellen</button><div id="backup-download"></div></div>
+    <p class="help-text">Speichere die ZIP-Datei in «Dateien» oder auf einem anderen Gerät. Lokaler Browserspeicher kann beim Löschen von Websitedaten oder bei Speicherknappheit verloren gehen.</p>
+    <div class="backup-card"><strong>Sicherung wiederherstellen</strong><p>Ersetzt die Daten auf diesem Gerät erst nach Prüfung und deiner Bestätigung.</p><label class="secondary-button file-button">ZIP-Datei auswählen<input id="restore-input" type="file" accept=".zip,application/zip"></label></div>
+    <button id="persist-storage" class="text-button">Dauerhafte Speicherung anfragen</button><p id="storage-info" class="help-text"></p><p id="backup-error" class="error" role="alert"></p>
+  </dialog>
+  <dialog id="help-dialog" aria-labelledby="help-title">
+    <div class="dialog-heading"><h2 id="help-title">Ausmass auf deinem iPad</h2><button class="close-dialog icon-button" aria-label="Schliessen">×</button></div>
+    <p>Einmal zum Home-Bildschirm hinzufügen. Danach öffnest du Ausmass über das App-Symbol.</p>
+    <ol class="install-steps"><li>Diese Seite in <strong>Safari</strong> öffnen.</li><li>Auf <strong>Teilen</strong> und dann <strong>Zum Home-Bildschirm</strong> tippen. Falls nötig, das Teilen-Menü nach unten scrollen.</li><li>Falls angezeigt, <strong>Als Web-App öffnen</strong> aktivieren und <strong>Hinzufügen</strong> wählen.</li><li>Ausmass über das neue Symbol starten und auf <strong>Offline bereit</strong> warten.</li></ol>
+    <div class="info-box">Installiere die App möglichst vor dem Erfassen deiner Daten. Safari und die Home-Bildschirm-App können getrennte Datenspeicher verwenden. Mit einer ZIP-Sicherung kannst du deine Daten übertragen.</div>
+    <p class="help-text">Keine Apple-Mitgliedschaft erforderlich. Bei privater Bereitstellung kann beim ersten Öffnen eine Anmeldung beim Hosting nötig sein. Offline verfügbar, solange die App-Dateien auf dem Gerät gespeichert bleiben. Eine direkte THETA-Verbindung ist in dieser Version noch nicht enthalten.</p>
+  </dialog>
+  <input id="photo-input" type="file" accept="image/*,.heic,.heif" multiple hidden>
+  <dialog id="photo-viewer" aria-labelledby="viewer-title">
+    <div class="dialog-heading"><h2 id="viewer-title">Bild ansehen</h2><button class="close-dialog icon-button" aria-label="Bildansicht schliessen">×</button></div>
+    <div class="viewer-toolbar"><div class="viewer-modes" role="group" aria-label="Bildmodus"><button data-mode="flat" aria-pressed="true">Bildansicht</button><button data-mode="panorama" aria-pressed="false" disabled>360°</button></div><button id="viewer-measurements" class="primary-button">Ausmassdaten / Messen</button><button id="viewer-manage" class="secondary-button">Foto bearbeiten</button><button id="viewer-large" class="text-button" aria-pressed="false">Grossansicht</button></div>
+    <div id="viewer-stage"><img id="viewer-image" alt=""></div>
+    <div id="panorama-controls" hidden>
+      <div class="panorama-buttons" role="group" aria-label="Panorama bewegen"><button data-turn="left" aria-label="Nach links drehen">←</button><button data-turn="up" aria-label="Nach oben schauen">↑</button><button data-turn="down" aria-label="Nach unten schauen">↓</button><button data-turn="right" aria-label="Nach rechts drehen">→</button><button id="viewer-zoom-in" aria-label="Panorama vergrössern">+</button><button id="viewer-zoom-out" aria-label="Panorama verkleinern">−</button><button id="viewer-reset">Ansicht zurücksetzen</button></div>
+      <div class="panorama-readout"><label for="viewer-fov">Blickwinkel <output id="viewer-fov-value">75°</output></label><input id="viewer-fov" type="range" min="35" max="110" value="75"><output id="viewer-position" aria-live="polite"></output></div>
+      <p class="help-text">Mit einem Finger drehen, mit zwei Fingern zoomen. Alternativ Pfeile und +/− verwenden. Die Richtung bezieht sich auf das Bild, nicht auf geografischen Norden.</p>
+    </div>
+    <p id="viewer-info" class="help-text"></p><p id="viewer-error" class="error" role="alert"></p>
+  </dialog>
+</body>
+</html>
