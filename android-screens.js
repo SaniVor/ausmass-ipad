@@ -20,8 +20,8 @@ function captureScreen(capture, selected, entries) {
     <div data-capture-editor ${entry.editing != null ? '' : 'hidden'}><div class="android-field"><label for="capture-edit-${entry.id}">Raumname bearbeiten</label><input id="capture-edit-${entry.id}" data-capture-edit maxlength="200" autocomplete="off" value="${escape(entry.editing ?? entry.roomName)}"></div><div class="editor-actions"><button class="primary-button" type="button" data-capture-edit-save>Speichern</button><button class="secondary-button" type="button" data-capture-edit-cancel>Abbrechen</button></div></div>
     <p data-capture-card-status ${entry.status ? '' : 'hidden'}>${escape(entry.status)}</p>
     <p data-capture-date style="margin:8px 0 0"></p></article>`;
-  return `<div class="android-title room-title-row"><h1>${escape(selected?.name || 'Aufnahmen')}</h1><button class="text-button" type="button" data-capture-back>${selected ? 'Projekte' : 'Dashboard'}</button></div>
-    ${selected ? '' : '<button class="text-button" type="button" data-route="projects">Projekt oder Raum wählen</button>'}
+  return `<div class="android-title room-title-row"><h1>${escape(selected?.name || 'Aufnahmen')}</h1><button class="text-button" type="button" data-capture-back>${capture.parent === 'projects' ? 'Projekte' : 'Dashboard'}</button></div>
+    ${selected || capture.legacyName != null ? '' : '<button class="text-button" type="button" data-route="projects">Projekt oder Raum wählen</button>'}
     <div class="android-field"><label for="capture-room">Raumname für nächste Aufnahme</label><input id="capture-room" maxlength="200" autocomplete="off" value="${escape(capture.roomName)}"></div>
     ${row([0, 1, 2])}
     <button class="text-button" type="button" data-capture-more aria-expanded="${capture.more}" aria-controls="capture-more">${capture.more ? 'Weitere Messwerte ausblenden' : 'Weitere Messwerte'}</button>
@@ -30,30 +30,83 @@ function captureScreen(capture, selected, entries) {
     <p data-capture-count>${count ? `${count} gespeicherte Aufnahme${count === 1 ? '' : 'n'}` : 'Noch keine gespeicherten Aufnahmen'}</p>
     <p id="capture-status" role="status" style="white-space:pre-line">${escape(capture.status)}</p>
     <div class="dashboard-actions"><button class="primary-button" type="button" data-capture-check>THETA prüfen</button><button class="primary-button" type="button" data-capture-shoot>Foto aufnehmen</button></div>
-    <div class="dashboard-actions"><button class="secondary-button" type="button" data-route="all-photos">Galerie öffnen</button><button class="secondary-button" type="button" data-route="export">Export</button></div>
+    <div class="dashboard-actions"><button class="secondary-button" type="button" data-capture-gallery>Galerie öffnen</button><button class="secondary-button" type="button" data-route="export">Export</button></div>
     ${count ? '' : '<p>Deine THETA-Aufnahmen erscheinen hier automatisch.</p>'}
     <div id="capture-photos">${entries.map(card).join('')}</div>`;
 }
 
-export function renderAndroidScreen({ main, workspace, project, room, page, editing, photoNames, theta, capture, captureEntries = [], callbacks }) {
+// Kacheln wie Android GalleryScreen.kt: Vorschau, «360°» bzw. Häkchen, Raumname, Datum, darunter die Aktionen.
+export function galleryTiles(items, { trash = false, selecting = false, exportBusy = false } = {}) {
+  return items.map(item => `<div class="gallery-item" data-gallery-item="${item.id}" data-search="${escape((item.roomName + '\n' + (item.fileName || '')).toLocaleLowerCase('de-CH'))}">
+    <button type="button" class="gallery-card" data-gallery-open aria-label="${escape(item.roomName)} · 360°-Aufnahme öffnen" ${selecting ? `aria-pressed="${item.chosen}"` : ''}>
+      <span class="gallery-thumb"><img alt="" data-thumb>${selecting ? `<span class="gallery-check" aria-hidden="true">${item.chosen ? '☑' : '☐'}</span>` : '<span class="gallery-badge">360°</span>'}</span>
+      <span class="gallery-name">${escape(item.roomName)}</span><span class="gallery-date">${escape(item.date)}</span>
+    </button>
+    ${selecting ? '' : `<div class="gallery-actions"><button type="button" class="text-button" data-gallery-edit>${trash ? 'Wiederherstellen' : 'Bearbeiten'}</button><button type="button" class="text-button" data-gallery-delete>Löschen</button></div>${trash ? '' : `<button type="button" class="text-button" data-gallery-export ${exportBusy ? 'disabled' : ''}>Exportieren</button>`}`}
+  </div>`).join('');
+}
+
+const moveControls = count => `<div class="move-controls"><p data-move-count>${count} ausgewählt</p><div class="editor-actions"><button type="button" class="primary-button" data-move-selected ${count ? '' : 'disabled'}>In Projekt verschieben</button><button type="button" class="text-button" data-move-cancel>Abbrechen</button></div></div>`;
+
+export const galleryCountText = (visible, total, query) => query.trim() ? `${visible} von ${total} Aufnahmen` : `${total} Aufnahmen · Neueste zuerst`;
+export const galleryEmptyText = (total, trash) => total ? 'Keine passenden Aufnahmen gefunden.' : trash ? 'Der Papierkorb ist leer.' : 'Noch keine Aufnahmen vorhanden.';
+
+function galleryScreen(view) {
+  const header = `<div class="android-title room-title-row"><h1>${view.trash ? 'Papierkorb' : 'Galerie'}</h1><button type="button" class="text-button" data-gallery-back>${view.trash ? 'Galerie' : 'Zurück'}</button></div>`;
+  const tools = view.selecting ? moveControls(view.chosenCount)
+    : `<div class="editor-actions">${view.trash ? '' : `<button type="button" class="text-button" data-gallery-trash>Papierkorb</button><button type="button" class="text-button" data-gallery-select ${view.items.length ? '' : 'disabled'}>Mehrere auswählen</button>`}</div>`;
+  return `${header}${tools}<div class="android-field"><label for="gallery-search">Raum oder Dateiname suchen</label><input id="gallery-search" maxlength="200" autocomplete="off" value="${escape(view.query)}"></div>
+    <p class="help-text" data-gallery-count>${galleryCountText(view.visible, view.items.length, view.query)}</p>
+    <p class="help-text" data-photo-status ${view.status ? '' : 'hidden'}>${escape(view.status)}</p>
+    <p class="gallery-empty" data-gallery-empty ${view.visible ? 'hidden' : ''}>${galleryEmptyText(view.items.length, view.trash)}</p>
+    <div class="gallery-grid">${galleryTiles(view.items, view)}</div>`;
+}
+
+function projectsScreen(view) {
+  const rows = view.projects.map(project => `<div class="project-row"><button type="button" class="project-name" data-open-project="${project.id}" data-menu-hold="${project.id}">${escape(project.name)}</button><button type="button" class="text-button" data-project-menu="${project.id}">Menü</button></div>`).join('');
+  const legacy = view.legacyNames.map(roomName => view.selecting
+    ? `<button type="button" class="secondary-button legacy-room" data-legacy-toggle="${escape(roomName)}" aria-pressed="${view.chosen.has(roomName)}"><span aria-hidden="true">${view.chosen.has(roomName) ? '☑' : '☐'}</span> ${escape(roomName)}</button>`
+    : `<button type="button" class="secondary-button legacy-room" data-legacy-menu="${escape(roomName)}">${escape(roomName)}</button>`).join('');
+  return `<div class="android-title room-title-row"><h1>Projekte</h1><button type="button" class="text-button" data-route="dashboard">Dashboard</button></div>
+    ${view.selecting ? moveControls(view.chosen.size) : '<button type="button" class="primary-button" data-create="project">Neues Projekt</button>'}
+    ${!view.selecting && view.status ? `<p>${escape(view.status)}</p>` : ''}
+    <div class="stack-actions">${view.selecting ? '' : rows}${!view.selecting && !view.projects.length ? '<p>Noch kein Projekt angelegt.</p>' : ''}</div>
+    ${view.legacyNames.length ? `<div class="room-title-row"><h2 class="section-heading">Bisherige Räume</h2>${view.selecting ? '' : '<button type="button" class="text-button" data-legacy-select>Mehrere auswählen</button>'}</div><div class="stack-actions">${legacy}</div>` : ''}`;
+}
+
+function viewerScreen(view) {
+  return `<div class="viewer-page">
+    <div class="viewer-head"><button type="button" class="primary-button" data-viewer-back>← Zurück</button><div class="viewer-titles"><strong>${escape(view.roomName)}</strong><small>360° Viewer</small></div></div>
+    <button type="button" class="primary-button wide-button" data-viewer-measure>Ausmassdaten / Messen</button>
+    <button type="button" class="secondary-button wide-button" data-viewer-export ${view.exportBusy ? 'disabled' : ''}>Dieses Bild exportieren</button>
+    <div class="editor-actions"><button type="button" class="text-button" data-viewer-edit>${view.trashed ? 'Wiederherstellen' : 'Bearbeiten'}</button><button type="button" class="text-button" data-viewer-delete>Löschen</button></div>
+    <p class="help-text" data-photo-status ${view.status ? '' : 'hidden'}>${escape(view.status)}</p>
+    <p class="error" data-viewer-error role="alert" hidden></p>
+    <div class="viewer-stage" data-viewer-stage></div>
+    <p class="help-text">Mit einem Finger drehen · mit zwei Fingern zoomen</p>
+    <p>${escape(view.date)}</p></div>`;
+}
+
+export function renderAndroidScreen({ main, workspace, project, room, page, editing, photoNames, theta, capture, captureEntries = [], views = {}, callbacks }) {
+  if (views.viewer) { main.innerHTML = viewerScreen(views.viewer); return false; }
   const projects = workspace.projects.filter(p => p.id !== trashId && p.id !== detachedId);
   const detached = workspace.projects.find(p => p.id === detachedId);
   const active = workspace.projects.filter(p => p.id !== trashId);
-  const rooms = active.flatMap(p => p.rooms), photoCount = rooms.reduce((n,r) => n+r.photoIds.length,0);
+  const trashedIds = new Set(workspace.trashedPhotoIds);
+  const rooms = active.flatMap(p => p.rooms), photoCount = rooms.reduce((n,r) => n+r.photoIds.filter(id => !trashedIds.has(id)).length,0);
   const title = (heading, subtitle = '') => `<div class="android-title"><h1>${escape(heading)}</h1>${subtitle ? `<p>${escape(subtitle)}</p>` : ''}</div>`;
   const noRoom = () => `${title('Ausmass – Aufnahmen')}<section class="card"><h2>${project ? 'Noch kein Raum vorhanden' : 'Noch kein Projekt vorhanden'}</h2><p>Projekt und Raum für die Aufnahmen festlegen.</p><button class="primary-button" data-create="${project ? 'room' : 'project'}">${project ? '+ Ersten Raum anlegen' : '+ Erstes Projekt anlegen'}</button></section>`;
   if (page === 'dashboard') {
     main.innerHTML = `${title('Ausmass', 'Baustellen-Dashboard')}<section class="card"><h2>Übersicht</h2><p>${rooms.length} Räume</p><p>${photoCount} gespeicherte Aufnahmen</p><p>${photoCount ? 'Aufnahmen in der Galerie öffnen.' : 'Noch keine Aufnahme vorhanden'}</p></section><button class="primary-button wide-button" data-new-capture>Neues Ausmass / Aufnahmen</button><section class="card"><h2>Baustelle</h2>${actions([['projects','Projekte'],['all-photos','Galerie'],['measurements','Messungen'],['theta','THETA-Status']])}</section><section class="card"><h2>Daten</h2>${actions([['export','Export'],['settings','Einstellungen / Diagnose']], 'stack-actions')}</section><p class="workflow-note">Workflow: Projekt → Raum → THETA-Aufnahmen → Messdaten → Export</p><p class="help-text">Automatische 3D-Berechnung ist noch nicht enthalten.</p>`;
   } else if (page === 'projects') {
-    main.innerHTML = `${title('Projekte', 'Projekt und Raum auswählen')}<button class="primary-button" data-create="project">Neues Projekt</button>${projects.map(p=>`<section class="card"><div class="room-title-row"><button class="primary-button" data-open-project="${p.id}">${escape(p.name)}</button><details><summary>Menü</summary><div class="stack-actions"><button class="text-button" data-rename-project="${p.id}">Projekt bearbeiten</button><button class="text-button" data-open-project="${p.id}">Fotos hinzufügen</button><button class="text-button" data-delete-project="${p.id}">Projekt löschen</button></div></details></div><div class="stack-actions">${p.rooms.map(r=>`<button class="room-choice secondary-button" data-project="${p.id}" data-room="${r.id}">${escape(r.name)} · ${r.photoIds.length} Aufnahmen</button>`).join('')}</div><button class="primary-button" data-project="${p.id}" data-new-room>Raum anlegen</button></section>`).join('')}${projects.length ? '' : '<p>Noch kein Projekt vorhanden.</p>'}${detached?.rooms.length ? `<section class="card"><h2>Bisherige Räume</h2><div class="stack-actions">${detached.rooms.map(r=>`<div><button class="secondary-button" data-project="${detachedId}" data-room="${r.id}">${escape(r.name)}</button> <button class="text-button" data-move-room="${r.id}">In Projekt verschieben</button></div>`).join('')}</div></section>`:''}`;
+    main.innerHTML = projectsScreen(views.projects);
   } else if (page === 'captures') {
     main.innerHTML = captureScreen(capture, projects.find(p => p.id === capture.projectId), captureEntries);
-  } else if (page === 'all-photos' || page === 'trash') {
-    const deleted = page === 'trash';
-    main.innerHTML = `${title(deleted ? 'Papierkorb' : 'Galerie')}<section class="card"><div class="editor-actions"><button class="text-button" data-route="${deleted ? 'all-photos' : 'trash'}">${deleted ? 'Zur Galerie' : 'Papierkorb'}</button></div><div id="photos" class="photo-grid"></div></section>`;
+  } else if (page === 'all-photos') {
+    main.innerHTML = galleryScreen(views.gallery);
   } else if (page === 'gallery') {
     if (!room) main.innerHTML = noRoom();
-    else main.innerHTML = `${title('Ausmass – Aufnahmen', project?.name)}<section class="card"><div class="room-title-row"><h2>${escape(room.name)}</h2><button class="secondary-button" data-rename>Raumname bearbeiten</button></div><p>Raum für die nächsten importierten Aufnahmen. Andere Räume links auswählen.</p><div class="dashboard-actions"><button class="primary-button" data-import>Foto / Panorama importieren</button><button class="secondary-button" data-route="theta">THETA X – Übernahme</button></div><p class="help-text">Direktes Auslösen der THETA X ist in der Web-Version nicht verfügbar.</p><button class="primary-button wide-button" data-route="measurements">Ausmassdaten / Messen</button></section><section class="card"><div class="card-heading photos-heading"><h2>Galerie <span>${room.photoIds.length}</span></h2><button class="text-button" data-route="all-photos">Alle Aufnahmen</button><button class="text-button" data-route="projects">Projekte</button></div><div id="photos" class="photo-grid"></div><p class="help-text">Aufnahme antippen → 360° Viewer oder Ausmassdaten / Messen.</p></section>`;
+    else main.innerHTML = `${title('Ausmass – Aufnahmen', project?.name)}<section class="card"><div class="room-title-row"><h2>${escape(room.name)}</h2><button class="secondary-button" data-rename>Raumname bearbeiten</button></div><p>Raum für die nächsten importierten Aufnahmen. Andere Räume links auswählen.</p><div class="dashboard-actions"><button class="primary-button" data-import>Foto / Panorama importieren</button><button class="secondary-button" data-route="theta">THETA X – Übernahme</button></div><p class="help-text">Direktes Auslösen der THETA X ist in der Web-Version nicht verfügbar.</p><button class="primary-button wide-button" data-route="measurements">Ausmassdaten / Messen</button></section><section class="card"><div class="card-heading photos-heading"><h2>Galerie <span>${views.roomItems.length}</span></h2><button class="text-button" data-route="all-photos">Alle Aufnahmen</button><button class="text-button" data-route="projects">Projekte</button></div><p class="help-text" data-photo-status ${views.photoStatus ? '' : 'hidden'}>${escape(views.photoStatus || '')}</p>${views.roomItems.length ? `<div class="gallery-grid">${galleryTiles(views.roomItems, { exportBusy: views.exportBusy })}</div>` : '<p class="gallery-empty">Noch keine Aufnahmen vorhanden.</p>'}<p class="help-text">Aufnahme antippen → 360° Viewer oder Ausmassdaten / Messen.</p></section>`;
   } else if (page === 'measurements') {
     if (!room) main.innerHTML = noRoom();
     else {
@@ -86,13 +139,6 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
   }
   main.querySelectorAll('[data-route]').forEach(b=>b.onclick=()=>callbacks.navigate(b.dataset.route));
   main.querySelectorAll('[data-create]').forEach(b=>b.onclick=()=>callbacks.create(b.dataset.create));
-  main.querySelectorAll('[data-room]').forEach(b=>b.onclick=()=>callbacks.select(b.dataset.project,b.dataset.room));
-  main.querySelectorAll('[data-open-project]').forEach(b=>b.onclick=()=>callbacks.openProject(b.dataset.openProject));
-  main.querySelectorAll('.room-title-row > [data-open-project]').forEach(b=>b.oncontextmenu=event=>{event.preventDefault(); b.nextElementSibling.open = true;});
-  main.querySelectorAll('[data-rename-project]').forEach(b=>b.onclick=()=>callbacks.renameProject(b.dataset.renameProject));
-  main.querySelectorAll('[data-delete-project]').forEach(b=>b.onclick=()=>callbacks.deleteProject(b.dataset.deleteProject));
-  main.querySelectorAll('[data-move-room]').forEach(b=>b.onclick=()=>callbacks.moveRoom(b.dataset.moveRoom));
-  main.querySelectorAll('[data-new-room]').forEach(b=>b.onclick=()=>callbacks.createRoom(b.dataset.project));
   main.querySelector('[data-new-capture]')?.addEventListener('click',callbacks.newCapture);
   main.querySelector('[data-rename]')?.addEventListener('click',callbacks.rename);
   main.querySelector('[data-import]')?.addEventListener('click',callbacks.importPhotos);
@@ -101,5 +147,5 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
   main.querySelector('[data-backup]')?.addEventListener('click',callbacks.backup);
   main.querySelector('[data-help]')?.addEventListener('click',callbacks.help);
   main.querySelector('#export-incremental')?.addEventListener('click',callbacks.export);
-  return !!main.querySelector('#photos');
+  return false;
 }

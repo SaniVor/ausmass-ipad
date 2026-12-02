@@ -44,22 +44,6 @@
   <dialog id="name-dialog" aria-labelledby="name-title">
     <form id="name-form"><div class="dialog-heading"><h2 id="name-title">Neues Projekt</h2><button type="button" class="close-dialog icon-button" aria-label="Schliessen">×</button></div><label id="name-label" for="entry-name">Projektname</label><input id="entry-name" name="name" required maxlength="200" autocomplete="off" placeholder="z. B. Umbau Seestrasse"><p id="name-error" class="error" role="alert"></p><div class="dialog-actions"><button type="button" class="close-dialog secondary-button">Abbrechen</button><button type="submit" class="primary-button">Anlegen</button></div></form>
   </dialog>
-  <dialog id="move-dialog" aria-labelledby="move-title">
-    <form id="move-form">
-      <div class="dialog-heading"><h2 id="move-title">In Projekt verschieben</h2><button type="button" class="close-dialog icon-button" aria-label="Schliessen">×</button></div>
-      <p id="move-summary"></p><label for="move-target">Zielprojekt</label><select id="move-target" required></select>
-      <p id="move-error" class="error" role="alert"></p>
-      <div class="dialog-actions"><button type="button" class="close-dialog secondary-button">Abbrechen</button><button class="primary-button" type="submit">Verschieben</button></div>
-    </form>
-  </dialog>
-  <dialog id="photo-actions" aria-labelledby="photo-actions-title">
-    <form id="photo-name-form">
-      <div class="dialog-heading"><h2 id="photo-actions-title">Foto bearbeiten</h2><button type="button" class="close-dialog icon-button" aria-label="Schliessen">×</button></div>
-      <label for="photo-name">Dateiname</label><input id="photo-name" required maxlength="500"><div class="android-dimensions"><div><label for="photo-f1Mm">F1 (cm)</label><input id="photo-f1Mm" inputmode="decimal"></div><div><label for="photo-f4Mm">F4 (cm)</label><input id="photo-f4Mm" inputmode="decimal"></div><div><label for="photo-f5Mm">F5 (cm)</label><input id="photo-f5Mm" inputmode="decimal"></div></div><p class="help-text">F1: Rohboden bis Mitte Kameralinse. F4 und F5: Seitliche Masse von der Rückwand.</p>
-      <p id="photo-action-error" class="error" role="alert"></p>
-      <div class="dialog-actions"><button id="photo-move" class="secondary-button" type="button">In Projekt verschieben</button><button id="photo-trash" class="secondary-button" type="button">Löschen</button><button class="primary-button" type="submit">Speichern</button></div>
-    </form>
-  </dialog>
   <dialog id="backup-dialog" aria-labelledby="backup-title">
     <div class="dialog-heading"><h2 id="backup-title">Deine Daten. Gut gesichert.</h2><button class="close-dialog icon-button" aria-label="Schliessen">×</button></div>
     <p>Eine vollständige Sicherung enthält alle Projekte, Masse, Notizen und Originalbilder.</p>
@@ -76,16 +60,5 @@
     <p class="help-text">Keine Apple-Mitgliedschaft erforderlich. Bei privater Bereitstellung kann beim ersten Öffnen eine Anmeldung beim Hosting nötig sein. Offline verfügbar, solange die App-Dateien auf dem Gerät gespeichert bleiben. Eine direkte THETA-Verbindung ist in dieser Version noch nicht enthalten.</p>
   </dialog>
   <input id="photo-input" type="file" accept="image/*,.heic,.heif" multiple hidden>
-  <dialog id="photo-viewer" aria-labelledby="viewer-title">
-    <div class="dialog-heading"><h2 id="viewer-title">Bild ansehen</h2><button class="close-dialog icon-button" aria-label="Bildansicht schliessen">×</button></div>
-    <div class="viewer-toolbar"><div class="viewer-modes" role="group" aria-label="Bildmodus"><button data-mode="flat" aria-pressed="true">Bildansicht</button><button data-mode="panorama" aria-pressed="false" disabled>360°</button></div><button id="viewer-measurements" class="primary-button">Ausmassdaten / Messen</button><button id="viewer-manage" class="secondary-button">Foto bearbeiten</button><button id="viewer-large" class="text-button" aria-pressed="false">Grossansicht</button></div>
-    <div id="viewer-stage"><img id="viewer-image" alt=""></div>
-    <div id="panorama-controls" hidden>
-      <div class="panorama-buttons" role="group" aria-label="Panorama bewegen"><button data-turn="left" aria-label="Nach links drehen">←</button><button data-turn="up" aria-label="Nach oben schauen">↑</button><button data-turn="down" aria-label="Nach unten schauen">↓</button><button data-turn="right" aria-label="Nach rechts drehen">→</button><button id="viewer-zoom-in" aria-label="Panorama vergrössern">+</button><button id="viewer-zoom-out" aria-label="Panorama verkleinern">−</button><button id="viewer-reset">Ansicht zurücksetzen</button></div>
-      <div class="panorama-readout"><label for="viewer-fov">Blickwinkel <output id="viewer-fov-value">75°</output></label><input id="viewer-fov" type="range" min="35" max="110" value="75"><output id="viewer-position" aria-live="polite"></output></div>
-      <p class="help-text">Mit einem Finger drehen, mit zwei Fingern zoomen. Alternativ Pfeile und +/− verwenden. Die Richtung bezieht sich auf das Bild, nicht auf geografischen Norden.</p>
-    </div>
-    <p id="viewer-info" class="help-text"></p><p id="viewer-error" class="error" role="alert"></p>
-  </dialog>
 </body>
 </html>

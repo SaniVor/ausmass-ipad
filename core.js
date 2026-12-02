@@ -1,5 +1,5 @@
 export const SCHEMA = 2;
-export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [] });
+export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {} });
 export const uid = () => crypto.randomUUID();
 
 export function dimension(value) {
@@ -56,7 +56,7 @@ export function validateWorkspace(input) {
   };
   const history = input.exportHistory ?? [];
   if (!Array.isArray(history) || history.length > 100000 || history.some(x => typeof x !== 'string' || x.length > 1600)) throw new Error('Ungültiger Exportverlauf.');
-  return {
+  const result = {
     schemaVersion: SCHEMA,
     revision: Number.isSafeInteger(input.revision) && input.revision >= 0 ? input.revision : 0,
     lastBackupAt: input.lastBackupAt == null ? null : date(input.lastBackupAt),
@@ -87,7 +87,32 @@ export function validateWorkspace(input) {
       };
     })
   };
+  // Papierkorb wie Android: ein Merkmal am Foto, das Foto bleibt an seinem Ort.
+  // Frühere Fassungen verschoben Fotos in ein Projekt «Papierkorb»; diese kommen unter «Bisherige Räume».
+  const trashed = Array.isArray(input.trashedPhotoIds) ? input.trashedPhotoIds.filter(value => typeof value === 'string') : [];
+  const oldTrash = result.projects.find(project => project.id === TRASH_ID);
+  if (oldTrash) {
+    let detached = result.projects.find(project => project.id === DETACHED_ID);
+    if (!detached) { detached = { id: DETACHED_ID, name: 'Bisherige Räume', rooms: [] }; result.projects.push(detached); }
+    for (const room of oldTrash.rooms) { detached.rooms.push(room); trashed.push(...room.photoIds); }
+    result.projects = result.projects.filter(project => project !== oldTrash);
+  }
+  const photoIds = new Set(result.projects.flatMap(project => project.rooms.flatMap(room => room.photoIds)));
+  result.trashedPhotoIds = [...new Set(trashed)].filter(id => photoIds.has(id));
+  // Kurzangaben je Foto (Dateiname, Aufnahmezeit) für Galerie, Suche und Sortierung ohne das Original zu laden.
+  const index = input.photoIndex && typeof input.photoIndex === 'object' ? input.photoIndex : {};
+  result.photoIndex = {};
+  for (const id of photoIds) {
+    const entry = Object.prototype.hasOwnProperty.call(index, id) ? index[id] : null;
+    result.photoIndex[id] = {
+      name: typeof entry?.name === 'string' && entry.name.length <= 500 ? entry.name : null,
+      capturedAt: typeof entry?.capturedAt === 'string' && Number.isFinite(Date.parse(entry.capturedAt)) ? entry.capturedAt : null
+    };
+  }
+  return result;
 }
+const TRASH_ID = 'ausmass-papierkorb', DETACHED_ID = 'ausmass-bisherige-raeume';
+const validDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
 
 export function newRoom(roomName) {
   return { id: uid(), name: name(roomName), widthMm: null, depthMm: null, heightMm: null,
@@ -139,8 +164,15 @@ export function validateBackup(manifest, files) {
     const data = files.get(`photos/${photo.id}`);
     if (!data || data.length !== photo.size) throw new Error('Ein Originalbild in der Sicherung fehlt oder ist beschädigt.');
     return { id: photo.id, name: photo.name, type: photo.type, size: photo.size,
-      data: new Blob([data], { type: photo.type }), thumbnail: null, cameraPosition: validateCameraPosition(photo.cameraPosition), renamed: photo.renamed === true };
+      data: new Blob([data], { type: photo.type }), thumbnail: null, cameraPosition: validateCameraPosition(photo.cameraPosition), renamed: photo.renamed === true,
+      capturedAt: validDate(photo.capturedAt) };
   });
   if (required.size) throw new Error('Die Sicherung enthält nicht alle Bilder.');
+  // Ältere Sicherungen ohne Kurzangaben: aus dem Bildverzeichnis ergänzen.
+  for (const photo of photos) {
+    const entry = workspace.photoIndex[photo.id];
+    if (entry && !entry.name) entry.name = photo.name;
+    if (entry && !entry.capturedAt) entry.capturedAt = photo.capturedAt;
+  }
   return { workspace, photos };
 }

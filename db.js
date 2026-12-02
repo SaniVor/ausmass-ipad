@@ -38,7 +38,7 @@ export async function loadWorkspace(db) {
   return workspace;
 }
 
-export async function writeWorkspace(db, workspace, photos = [], replace = false) {
+export async function writeWorkspace(db, workspace, photos = [], replace = false, removeIds = []) {
   const checked = validateWorkspace(workspace);
   // WebKit ephemeral/private sessions cannot persist Blob/File objects in IDB.
   // Store their exact bytes; materialise files only for display, sharing and backups.
@@ -60,6 +60,7 @@ export async function writeWorkspace(db, workspace, photos = [], replace = false
         }
         checked.revision = (request.result?.revision || 0) + 1;
         if (replace) tx.objectStore('photos').clear();
+        for (const id of removeIds) tx.objectStore('photos').delete(id);
         for (const photo of prepared) tx.objectStore('photos').put(photo);
         tx.objectStore('state').put(checked, 'workspace');
       } catch (error) { failure = error; tx.abort(); }

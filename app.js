@@ -1,22 +1,26 @@
 import { emptyWorkspace, uid, name, centimetres, asCentimetres, androidMeasurements, newRoom, roomIn, validateBackup } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace, getPhoto } from './db.js';
 import { makeZip, readZip } from './zip.js';
-import { createPhotoViewer } from './photo-viewer.js';
-import { detachedId, trashId, isUserProject, systemProject, movePhotos } from './organisation.js';
-import { renderAndroidScreen, CAPTURE_LABELS } from './android-screens.js';
+import { mountViewer } from './photo-viewer.js';
+import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
+import { renderAndroidScreen, CAPTURE_LABELS, galleryCountText, galleryEmptyText } from './android-screens.js';
 import { cameraStatus, takePicture, latestPhoto } from './theta.js';
 
 const $ = selector => document.querySelector(selector);
-const photoViewer = createPhotoViewer($('#photo-viewer'));
 const escape = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const number = value => value == null ? '—' : new Intl.NumberFormat('de-CH').format(value);
 const bytes = size => size < 1e6 ? `${Math.ceil(size / 1000)} KB` : `${(size / 1e6).toFixed(1)} MB`;
 const date = value => new Intl.DateTimeFormat('de-CH', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value));
 let db, workspace = emptyWorkspace(), projectId, roomId, nameMode, dirty = false, busy = false;
 let page = 'dashboard', editing = false;
-let selectedPhoto, viewerRoomId, moveRequest, projectBeingEdited;
+let projectBeingEdited;
 let theta = { state: 'unchecked' };
 const selection = new Set();
+// Galerie, Viewer und Projekte wie Android (GalleryScreen.kt, PhotoDetailScreen, ProjectsScreen.kt).
+let gallery = { trash: false, query: '', projectId: null, parent: 'dashboard', selecting: false, chosen: new Set() };
+let projectsView = { selecting: false, chosen: new Set(), status: '' };
+let viewer = null, viewerHandle = null, photoStatus = '', exportBusy = false;
+const thumbs = new Map();
 const userProjects = () => workspace.projects.filter(isUserProject);
 const cameraFields = ['f1Mm','f4Mm','f5Mm'];
 const dimensionFields = ['widthMm','depthMm','heightMm',...cameraFields];
@@ -25,7 +29,7 @@ const CAPTURE_KEYS = ['widthMm','depthMm','heightMm','underlayMm','coldWater','w
 const CAPTURE_TEXT = new Set(['coldWater','warmWater','referenceDescription']);
 const CAPTURE_READY = 'Bereit für neue THETA-Aufnahme';
 const blankCaptureFields = () => Array(CAPTURE_KEYS.length).fill('');
-let capture = { projectId: null, roomName: '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
+let capture = { projectId: null, legacyName: null, parent: 'dashboard', roomName: '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
 const sessionPhotoIds = [], captureCardStatus = new Map(), captureEditing = new Map();
 const mayBeZero = key => key === 'f4Mm' || key === 'f5Mm' || key === 'underlayMm';
 const photoNames = new Map();
@@ -83,15 +87,16 @@ function renderNavigation() {
   $('#project-select').disabled = !projects.length || !db;
   $('#add-room').disabled = !project || !db;
   $('#room-count').textContent = project?.rooms.length || 0;
+  const trashed = trashedSet(), count = room => room.photoIds.filter(id => !trashed.has(id)).length;
   $('#room-list').innerHTML = project?.rooms.length ? project.rooms.map(room => `
     <button class="room-link" data-room="${room.id}" ${room.id === roomId ? 'aria-current="page"' : ''}>
       <span class="room-symbol" aria-hidden="true">⌑</span><span><span class="room-name">${escape(room.name)}</span>
-      <small>${room.photoIds.length} ${room.photoIds.length === 1 ? 'Foto' : 'Fotos'} · ${room.widthMm && room.depthMm ? `${number(room.widthMm)} × ${number(room.depthMm)} mm` : 'Masse noch offen'}</small></span>
+      <small>${count(room)} ${count(room) === 1 ? 'Foto' : 'Fotos'} · ${room.widthMm && room.depthMm ? `${number(room.widthMm)} × ${number(room.depthMm)} mm` : 'Masse noch offen'}</small></span>
     </button>`).join('') : '<p class="sidebar-empty">Hier finden deine Räume ihren Platz.</p>';
   $('#room-list').querySelectorAll('[data-room]').forEach(button => button.onclick = () => {
     if (busy || !leaveEditor()) return;
     roomId = button.dataset.room;
-    page = 'gallery'; editing = false; selection.clear();
+    page = 'gallery'; editing = false; selection.clear(); viewer = null;
     dirty = false;
     render();
     $('#main').focus({ preventScroll: true });
@@ -100,26 +105,20 @@ function renderNavigation() {
 
 function navigate(next) {
   if (busy || !leaveEditor()) return;
-  dirty=false; editing=false; selection.clear(); page=next; render(); window.scrollTo(0,0);
+  if (next === 'all-photos') { openGallery('dashboard', null); return; }
+  if (next === 'projects' && page !== 'projects') projectsView = { selecting: false, chosen: new Set(), status: '' };
+  dirty=false; editing=false; selection.clear(); viewer = null; page=next; render(); window.scrollTo(0,0);
 }
 document.querySelectorAll('[data-page]').forEach(button=>button.onclick=()=>navigate(button.dataset.page));
-$('#viewer-measurements').onclick = () => {
-  if (busy || !leaveEditor()) return;
-  const project = workspace.projects.find(p => p.rooms.some(r => r.id === viewerRoomId));
-  if (!project) return;
-  $('#photo-viewer').close();
-  projectId = project.id;
-  roomId = viewerRoomId;
-  dirty = false;
-  navigate('measurements');
-};
 
 function render() {
   renderNavigation();
+  viewerHandle?.dispose(); viewerHandle = null;
   photoURLs.forEach(URL.revokeObjectURL); photoURLs=[];
   const token=++loadingPhotos, room=currentRoom();
-  const entries = page === 'captures' ? captureEntries() : [];
-  const hasPhotos=renderAndroidScreen({main:$('#main'),workspace,project:currentProject(),room,page,editing,photoNames,theta,capture,captureEntries:entries,callbacks:{
+  const entries = page === 'captures' && !viewer ? captureEntries() : [];
+  const views = buildViews(room);
+  const hasPhotos=renderAndroidScreen({main:$('#main'),workspace,project:currentProject(),room,page,editing,photoNames,theta,capture,captureEntries:entries,views,callbacks:{
     navigate,
     newCapture: () => openCapture(null),
     thetaCheck,
@@ -127,10 +126,6 @@ function render() {
     create:openName,
     openProject,
     renameProject: id => { projectBeingEdited = id; openName('rename-project'); },
-    deleteProject,
-    moveRoom: id => openMove({ roomId: id }),
-    createRoom:id=>{projectId=id;roomId=currentProject()?.rooms[0]?.id;openName('room');},
-    select:(project,selectedRoom)=>{if(!leaveEditor())return;projectId=project;roomId=selectedRoom;page='gallery';selection.clear();dirty=false;editing=false;render();},
     rename:()=>openName('rename'),
     importPhotos:()=>$('#photo-input').click(),
     edit:()=>{editing=true;dirty=false;render();},
@@ -151,13 +146,11 @@ function render() {
       workspace=await writeWorkspace(db,next);dirty=false;editing=false;render();window.scrollTo(0,0);notify('Masse und Notizen gespeichert.');
     },'#measurement-error')
   }});
+  if (viewer) { bindViewer(views.viewer); return; }
   if (page === 'captures') bindCapture(entries, token);
-  if (hasPhotos) {
-    const galleryRooms = page === 'trash' ? (workspace.projects.find(p => p.id === trashId)?.rooms ?? [])
-      : page === 'all-photos' ? workspace.projects.filter(p => p.id !== trashId).flatMap(p => p.rooms)
-      : room ? [room] : [];
-    renderPhotos(galleryRooms, token);
-  }
+  if (page === 'all-photos') bindGallery(views.gallery, token);
+  if (page === 'gallery' && room) bindTiles($('#main'), views.roomItems, token, {});
+  if (page === 'projects') bindProjects();
   if(room && page==='measurements'){
     for(const id of room.photoIds)getPhoto(db,id).then(photo=>{
       photoNames.set(id,photo.name);if(token!==loadingPhotos)return;
@@ -166,56 +159,530 @@ function render() {
   }
 }
 
-async function renderPhotos(rooms, token) {
-  const entries = rooms.flatMap(room => room.photoIds.map(id => ({ room, id })));
-  if (!entries.length) {
-    $('#photos').className = 'photo-empty';
-    $('#photos').textContent = page === 'trash' ? 'Der Papierkorb ist leer.' : 'Noch keine Aufnahmen vorhanden.';
+// ---------- Fotos: Lage, Papierkorb, Vorschau ----------
+
+const trashedSet = () => new Set(workspace.trashedPhotoIds);
+const indexEntry = id => workspace.photoIndex[id] ?? { name: null, capturedAt: null };
+const photoDate = id => { const value = indexEntry(id).capturedAt; return value ? androidDate(value) : ''; };
+
+// Alle Fotos neueste zuerst (Android: nach Änderungsdatum absteigend); ohne bekanntes Datum ans Ende.
+function photoEntries({ trash = false, projectId: scope = null } = {}) {
+  const trashed = trashedSet(), list = [];
+  let order = 0;
+  for (const project of workspace.projects) {
+    if (scope && project.id !== scope) continue;
+    for (const room of project.rooms) for (const id of room.photoIds) {
+      if (trashed.has(id) !== trash) continue;
+      list.push({ id, project, room, order: order++, time: Date.parse(indexEntry(id).capturedAt ?? '') });
+    }
+  }
+  return list.sort((a, b) => (Number.isFinite(b.time) ? b.time : -Infinity) - (Number.isFinite(a.time) ? a.time : -Infinity) || b.order - a.order);
+}
+
+const tileItem = (entry, chosen = false) => ({ id: entry.id, roomName: entry.room.name, fileName: indexEntry(entry.id).name || '', date: photoDate(entry.id), chosen });
+
+function thumbURL(id) {
+  if (!thumbs.has(id)) {
+    const loading = getPhoto(db, id).then(photo => {
+      rememberIndex(id, photo);
+      return URL.createObjectURL(photo.thumbnail || photo.data);
+    });
+    loading.catch(() => thumbs.delete(id));
+    thumbs.set(id, loading);
+  }
+  return thumbs.get(id);
+}
+
+function forgetThumb(id) {
+  const loading = thumbs.get(id);
+  thumbs.delete(id);
+  loading?.then(url => URL.revokeObjectURL(url)).catch(() => {});
+}
+
+// Fehlende Kurzangaben (ältere Fotos) beim ersten Laden der Vorschau nachtragen.
+const pendingIndex = new Map();
+let indexTimer = 0;
+function rememberIndex(id, photo) {
+  const entry = workspace.photoIndex[id];
+  if (!entry || (entry.name && entry.capturedAt) || (entry.name && !photo.capturedAt)) return;
+  pendingIndex.set(id, { name: entry.name || photo.name, capturedAt: entry.capturedAt || photo.capturedAt || null });
+  clearTimeout(indexTimer);
+  indexTimer = setTimeout(flushIndex, 1500);
+}
+async function flushIndex() {
+  if (!pendingIndex.size) return;
+  if (busy || dirty) { indexTimer = setTimeout(flushIndex, 3000); return; }
+  busy = true;
+  try {
+    const next = structuredClone(workspace);
+    for (const [id, entry] of pendingIndex) if (next.photoIndex[id]) next.photoIndex[id] = entry;
+    pendingIndex.clear();
+    workspace = await writeWorkspace(db, next);
+  } catch (error) { console.error(error); }
+  finally { busy = false; }
+}
+
+async function fillTiles(container, items, token) {
+  for (const item of items) {
+    const tile = container.querySelector(`[data-gallery-item="${item.id}"]`);
+    const img = tile?.querySelector('[data-thumb]');
+    if (!img) continue;
+    try {
+      const url = await thumbURL(item.id);
+      if (token !== loadingPhotos) return;
+      img.src = url;
+    } catch (error) {
+      if (token !== loadingPhotos) return;
+      img.replaceWith(Object.assign(document.createElement('span'), { className: 'gallery-placeholder', textContent: '360° öffnen' }));
+    }
+  }
+}
+
+function setPhotoStatus(text) {
+  photoStatus = text;
+  document.querySelectorAll('[data-photo-status]').forEach(element => { element.textContent = text; element.hidden = !text; });
+}
+
+// Kachel-Aktionen (Galerie und Raumseite).
+function bindTiles(container, items, token, { trash = false, selecting = false, onToggle } = {}) {
+  for (const item of items) {
+    const tile = container.querySelector(`[data-gallery-item="${item.id}"]`);
+    if (!tile) continue;
+    tile.querySelector('[data-gallery-open]').onclick = () => selecting ? onToggle(item, tile) : openViewer(item.id);
+    const edit = tile.querySelector('[data-gallery-edit]');
+    if (edit) edit.onclick = () => trash ? restorePhoto(item.id) : editPhoto(item.id);
+    const remove = tile.querySelector('[data-gallery-delete]');
+    if (remove) remove.onclick = () => askDelete(item.id);
+    const exporter = tile.querySelector('[data-gallery-export]');
+    if (exporter) {
+      exporter.addEventListener('pointerdown', () => prefetchPhoto(item.id));
+      exporter.onclick = () => exportSingle(item.id);
+    }
+  }
+  fillTiles(container, items, token);
+}
+
+// ---------- Galerie (Android GalleryScreen.kt) ----------
+
+function openGallery(parent, scopeProjectId) {
+  if (busy || !leaveEditor()) return;
+  gallery = { trash: false, query: '', projectId: scopeProjectId, parent, selecting: false, chosen: new Set() };
+  photoStatus = '';
+  dirty = false; editing = false; viewer = null;
+  page = 'all-photos';
+  render();
+  window.scrollTo(0, 0);
+}
+
+function galleryItems() {
+  return photoEntries({ trash: gallery.trash, projectId: gallery.projectId }).map(entry => tileItem(entry, gallery.chosen.has(entry.id)));
+}
+
+function matchesQuery(item, query) {
+  const text = query.trim().toLocaleLowerCase('de-CH');
+  return !text || item.roomName.toLocaleLowerCase('de-CH').includes(text) || item.fileName.toLocaleLowerCase('de-CH').includes(text);
+}
+
+function bindGallery(view, token) {
+  const main = $('#main');
+  main.querySelector('[data-gallery-back]').onclick = () => {
+    if (gallery.selecting) { gallery.selecting = false; gallery.chosen.clear(); render(); return; }
+    if (gallery.trash) { gallery = { ...gallery, trash: false, query: '' }; photoStatus = ''; render(); return; }
+    navigate(gallery.parent);
+  };
+  const trashButton = main.querySelector('[data-gallery-trash]');
+  if (trashButton) trashButton.onclick = () => { gallery = { ...gallery, trash: true, query: '', selecting: false, chosen: new Set() }; photoStatus = ''; render(); };
+  const select = main.querySelector('[data-gallery-select]');
+  if (select) select.onclick = () => { gallery.selecting = true; gallery.chosen.clear(); render(); };
+  const move = main.querySelector('[data-move-selected]');
+  if (move) move.onclick = () => assignDialog({ preselected: [...gallery.chosen] });
+  const cancel = main.querySelector('[data-move-cancel]');
+  if (cancel) cancel.onclick = () => { gallery.selecting = false; gallery.chosen.clear(); render(); };
+  // Suche filtert die vorhandenen Kacheln, ohne die Seite neu zu zeichnen (Fokus und Tastatur bleiben).
+  const search = main.querySelector('#gallery-search');
+  search.addEventListener('input', () => {
+    gallery.query = search.value;
+    let visible = 0;
+    for (const item of view.items) {
+      const shown = matchesQuery(item, gallery.query);
+      main.querySelector(`[data-gallery-item="${item.id}"]`).hidden = !shown;
+      if (shown) visible++;
+    }
+    main.querySelector('[data-gallery-count]').textContent = galleryCountText(visible, view.items.length, gallery.query);
+    const empty = main.querySelector('[data-gallery-empty]');
+    empty.textContent = galleryEmptyText(view.items.length, gallery.trash);
+    empty.hidden = visible > 0;
+  });
+  const toggle = (item, tile) => {
+    if (gallery.chosen.has(item.id)) gallery.chosen.delete(item.id); else gallery.chosen.add(item.id);
+    const chosen = gallery.chosen.has(item.id);
+    tile.querySelector('[data-gallery-open]').setAttribute('aria-pressed', String(chosen));
+    tile.querySelector('.gallery-check').textContent = chosen ? '☑' : '☐';
+    main.querySelector('[data-move-count]').textContent = `${gallery.chosen.size} ausgewählt`;
+    main.querySelector('[data-move-selected]').disabled = !gallery.chosen.size;
+  };
+  bindTiles(main, view.items, token, { trash: gallery.trash, selecting: gallery.selecting, onToggle: toggle });
+}
+
+// ---------- 360°-Viewer als Seite (Android PhotoDetailScreen) ----------
+
+function openViewer(id) {
+  if (busy) return;
+  viewer = { photoId: id };
+  render();
+  window.scrollTo(0, 0);
+}
+
+function closeViewer() {
+  viewer = null;
+  render();
+}
+
+let prefetched = null;
+function prefetchPhoto(id) {
+  if (prefetched?.id !== id) prefetched = { id, loading: getPhoto(db, id) };
+  prefetched.loading.catch(() => { prefetched = null; });
+  return prefetched.loading;
+}
+
+// Einzelbild exportieren: über das Teilen-Menü (Android: Speicherort wählen).
+async function exportSingle(id) {
+  if (exportBusy || busy) return;
+  exportBusy = true;
+  document.querySelectorAll('[data-gallery-export],[data-viewer-export]').forEach(button => { button.disabled = true; });
+  setPhotoStatus('Speicherort für das Originalbild wählen …');
+  try {
+    const photo = await prefetchPhoto(id);
+    const file = new File([photo.data], photo.name, { type: photo.type });
+    try {
+      if (!navigator.canShare?.({ files: [file] })) throw Object.assign(new Error('Teilen nicht verfügbar'), { name: 'NotSupportedError' });
+      await navigator.share({ files: [file] });
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      download(file, photo.name);
+    }
+    setPhotoStatus('Bild exportiert ✓');
+  } catch (error) {
+    setPhotoStatus(error?.name === 'AbortError' ? 'Export abgebrochen' : 'Bildexport fehlgeschlagen. Bitte erneut versuchen.');
+  } finally {
+    exportBusy = false;
+    document.querySelectorAll('[data-gallery-export],[data-viewer-export]').forEach(button => { button.disabled = false; });
+  }
+}
+
+function bindViewer(view) {
+  const main = $('#main'), id = viewer.photoId;
+  main.querySelector('[data-viewer-back]').onclick = closeViewer;
+  main.querySelector('[data-viewer-measure]').onclick = () => {
+    const found = locatePhoto(workspace, id);
+    if (!found) return;
+    viewer = null;
+    projectId = found.project.id; roomId = found.room.id;
+    navigate('measurements');
+  };
+  const exporter = main.querySelector('[data-viewer-export]');
+  exporter.addEventListener('pointerdown', () => prefetchPhoto(id));
+  exporter.onclick = () => exportSingle(id);
+  main.querySelector('[data-viewer-edit]').onclick = () => view.trashed ? restorePhoto(id) : editPhoto(id);
+  main.querySelector('[data-viewer-delete]').onclick = () => askDelete(id);
+  const stage = main.querySelector('[data-viewer-stage]'), error = main.querySelector('[data-viewer-error]');
+  const token = loadingPhotos;
+  prefetchPhoto(id).then(photo => {
+    if (token !== loadingPhotos || !viewer) return;
+    rememberIndex(id, photo);
+    viewerHandle = mountViewer(stage, photo, problem => { error.textContent = problem.message; error.hidden = false; });
+  }).catch(problem => { if (token === loadingPhotos) { error.textContent = problem.message; error.hidden = false; } });
+}
+
+// ---------- Seitenmodelle ----------
+
+function buildViews(room) {
+  if (viewer) {
+    const found = locatePhoto(workspace, viewer.photoId);
+    if (!found) viewer = null;
+    else return { viewer: { roomName: found.room.name, date: photoDate(viewer.photoId), trashed: trashedSet().has(viewer.photoId), status: photoStatus, exportBusy } };
+  }
+  if (page === 'all-photos') {
+    const items = galleryItems();
+    return { gallery: { trash: gallery.trash, selecting: gallery.selecting, chosenCount: gallery.chosen.size, query: gallery.query,
+      items, visible: items.filter(item => matchesQuery(item, gallery.query)).length, status: photoStatus, exportBusy } };
+  }
+  if (page === 'gallery' && room) {
+    const trashed = trashedSet(), found = locatePhoto(workspace, room.photoIds[0]);
+    const items = photoEntries({}).filter(entry => entry.room.id === room.id && !trashed.has(entry.id)).map(entry => tileItem(entry));
+    return { roomItems: items, photoStatus, exportBusy, found };
+  }
+  if (page === 'projects') {
+    const trashed = trashedSet(), detached = workspace.projects.find(project => project.id === detachedId);
+    const names = [...new Set((detached?.rooms ?? []).filter(entry => entry.photoIds.some(id => !trashed.has(id))).map(entry => entry.name))]
+      .sort((a, b) => a.localeCompare(b, 'de-CH', { sensitivity: 'base' }));
+    for (const chosen of [...projectsView.chosen]) if (!names.includes(chosen)) projectsView.chosen.delete(chosen);
+    return { projects: { projects: userProjects(), legacyNames: names, selecting: projectsView.selecting, chosen: projectsView.chosen, status: projectsView.status } };
+  }
+  return {};
+}
+
+// ---------- App-eigene Dialoge (Android AlertDialog) ----------
+
+function appDialog(title, bodyHTML, buttons = []) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'app-dialog';
+  dialog.innerHTML = '<div class="dialog-heading"><h2></h2></div><div class="app-dialog-body"></div><p class="error" data-dialog-error role="alert" hidden></p><div class="dialog-actions"></div>';
+  dialog.querySelector('h2').textContent = title;
+  const context = {
+    dialog,
+    find: selector => dialog.querySelector(selector),
+    close: () => { if (dialog.open) dialog.close(); },
+    error(text) { const element = dialog.querySelector('[data-dialog-error]'); element.textContent = text; element.hidden = !text; },
+    setBody(html) { dialog.querySelector('.app-dialog-body').innerHTML = html; },
+    setButtons(list) {
+      const row = dialog.querySelector('.dialog-actions');
+      row.replaceChildren(...list.map(entry => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = entry.className || 'text-button';
+        button.textContent = entry.label;
+        button.disabled = !!entry.disabled;
+        if (entry.name) button.dataset.dialogButton = entry.name;
+        button.onclick = () => entry.action(context);
+        return button;
+      }));
+    }
+  };
+  context.setBody(bodyHTML);
+  context.setButtons(buttons);
+  dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+  dialog.addEventListener('close', () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+  return context;
+}
+
+const closeButton = label => ({ label, action: context => context.close() });
+
+// «Foto bearbeiten» wie Android: Raumnamen bearbeiten, In Projekt verschieben, Aus Projekt entfernen.
+function editPhoto(id) {
+  if (busy) return;
+  const found = locatePhoto(workspace, id);
+  if (!found) return;
+  const inProject = found.project.id !== detachedId;
+  const dialog = appDialog('Foto bearbeiten', `<div class="dialog-options"><button type="button" class="text-button" data-option="rename">Raumnamen bearbeiten</button><button type="button" class="text-button" data-option="move">In Projekt verschieben</button>${inProject ? '<button type="button" class="text-button" data-option="detach">Aus Projekt entfernen</button>' : ''}</div>`, [closeButton('Schliessen')]);
+  dialog.find('[data-option="rename"]').onclick = () => { dialog.close(); renameDialog(id); };
+  dialog.find('[data-option="move"]').onclick = () => { dialog.close(); assignDialog({ preselected: [id] }); };
+  const detach = dialog.find('[data-option="detach"]');
+  if (detach) detach.onclick = () => run(async () => {
+    try {
+      const next = structuredClone(workspace), current = locatePhoto(next, id);
+      movePhotoToLegacyName(next, id, current.room.name);
+      workspace = await writeWorkspace(db, next);
+      dialog.close();
+    } catch (error) { console.error(error); setPhotoStatus('Projektzuordnung konnte nicht entfernt werden.'); }
+  }).then(render);
+}
+
+// Android saveRoomName: Projektraum umbenennen; ohne Projekt betrifft es nur dieses Foto (leer = «Ohne Raumname»).
+async function savePhotoRoomName(id, value) {
+  const next = structuredClone(workspace), found = locatePhoto(next, id);
+  if (!found) return false;
+  const roomName = String(value).trim();
+  if (found.project.id === detachedId) {
+    const legacyName = roomName || 'Ohne Raumname';
+    if (legacyName.length > 200) return false;
+    movePhotoToLegacyName(next, id, legacyName);
+  } else {
+    if (!roomName || roomName.length > 200 || found.project.rooms.some(room => room.id !== found.room.id && sameName(room.name, roomName))) return false;
+    found.room.name = roomName;
+    found.room.updatedAt = new Date().toISOString();
+  }
+  workspace = await writeWorkspace(db, next);
+  return true;
+}
+
+function renameDialog(id) {
+  const found = locatePhoto(workspace, id);
+  if (!found) return;
+  const dialog = appDialog('Raumname bearbeiten', `<div class="android-field"><label for="dialog-room-name">Raumname</label><input id="dialog-room-name" maxlength="100" autocomplete="off" value="${escape(found.room.name)}"></div>`, []);
+  const input = dialog.find('#dialog-room-name');
+  const save = () => run(async () => {
+    let saved = false;
+    try { saved = await savePhotoRoomName(id, input.value); } catch (error) { console.error(error); }
+    if (saved) dialog.close();
+    else dialog.error('Name konnte nicht gespeichert werden. Prüfe, ob er bereits vergeben ist.');
+  }).then(render);
+  dialog.setButtons([closeButton('Abbrechen'), { label: 'Speichern', name: 'save', disabled: !input.value.trim(), action: save }]);
+  input.addEventListener('input', () => { dialog.find('[data-dialog-button="save"]').disabled = !input.value.trim(); dialog.error(''); });
+}
+
+// Android AssignPhotosDialog: «In Projekt verschieben» (vorgewählte Fotos) bzw. «Fotos hinzufügen» (Auswahl im Dialog).
+function assignDialog({ preselected = null, presetProjectId = null }) {
+  if (busy) return;
+  let chosenProject = presetProjectId, query = '';
+  const chosen = new Set();
+  const available = photoEntries({}).filter(entry => isUserProject(entry.project) || entry.project.id === detachedId).map(entry => tileItem(entry));
+  const dialog = appDialog(preselected ? 'In Projekt verschieben' : 'Fotos hinzufügen', '', []);
+  const selected = () => preselected ?? [...chosen];
+  const update = () => {
+    const button = dialog.find('[data-dialog-button="assign"]');
+    if (button) button.disabled = !selected().length;
+    const count = dialog.find('[data-assign-count]');
+    if (count) count.textContent = `${chosen.size} ausgewählt`;
+  };
+  const draw = () => {
+    const project = userProjects().find(entry => entry.id === chosenProject);
+    dialog.error('');
+    if (!project) {
+      const projects = userProjects();
+      dialog.setBody(`${projects.length ? '' : '<p>Lege zuerst ein Projekt an.</p>'}<div class="dialog-list">${projects.map(entry => `<button type="button" class="secondary-button" data-choose-project="${entry.id}">${escape(entry.name)}</button>`).join('')}</div>`);
+      dialog.dialog.querySelectorAll('[data-choose-project]').forEach(button => { button.onclick = () => { chosenProject = button.dataset.chooseProject; draw(); }; });
+      dialog.setButtons([closeButton('Abbrechen')]);
+      return;
+    }
+    const count = preselected?.length ?? 0;
+    const list = preselected ? '' : `<div class="android-field"><label for="assign-search">Raum oder Dateiname suchen</label><input id="assign-search" maxlength="200" autocomplete="off" value="${escape(query)}"></div><p data-assign-count>${chosen.size} ausgewählt</p>
+      <div class="dialog-list">${available.map(item => `<label class="assign-row" data-assign-row="${item.id}" ${matchesQuery(item, query) ? '' : 'hidden'}><input type="checkbox" data-assign="${item.id}" ${chosen.has(item.id) ? 'checked' : ''}><span><span>${escape(item.roomName)}</span><small>${escape(item.fileName)}</small></span></label>`).join('')}</div>
+      <p data-assign-none ${available.some(item => matchesQuery(item, query)) ? 'hidden' : ''}>Keine Aufnahmen gefunden.</p>`;
+    dialog.setBody(`<p><strong>${escape(project.name)}</strong></p>${preselected && count ? `<p>${count === 1 ? '1 Foto ausgewählt' : `${count} Fotos ausgewählt`}</p>` : ''}<p>Die vorhandenen Raumnamen und Messdaten werden übernommen.</p>${presetProjectId ? '' : '<button type="button" class="text-button" data-switch-project>Projekt wechseln</button>'}${list}${preselected && !count ? '<p>Keine Aufnahmen gefunden.</p>' : ''}`);
+    const switcher = dialog.find('[data-switch-project]');
+    if (switcher) switcher.onclick = () => { chosenProject = null; draw(); };
+    const search = dialog.find('#assign-search');
+    if (search) search.addEventListener('input', () => {
+      query = search.value;
+      let any = false;
+      for (const item of available) {
+        const shown = matchesQuery(item, query);
+        dialog.find(`[data-assign-row="${item.id}"]`).hidden = !shown;
+        any = any || shown;
+      }
+      dialog.find('[data-assign-none]').hidden = any;
+    });
+    dialog.dialog.querySelectorAll('[data-assign]').forEach(box => { box.onchange = () => { if (box.checked) chosen.add(box.dataset.assign); else chosen.delete(box.dataset.assign); dialog.error(''); update(); }; });
+    dialog.setButtons([closeButton('Abbrechen'), { label: 'In Projekt übernehmen', name: 'assign', className: 'text-button', disabled: !selected().length, action: () => assign(project) }]);
+  };
+  const assign = project => run(async () => {
+    const ids = selected();
+    try {
+      const next = structuredClone(workspace), trashed = new Set(next.trashedPhotoIds);
+      if (!ids.length || ids.some(id => trashed.has(id) || !locatePhoto(next, id))) throw new Error('Auswahl ungültig');
+      assignPhotosByName(next, ids, project.id);
+      workspace = await writeWorkspace(db, next);
+      const message = `${ids.length === 1 ? '1 Foto' : `${ids.length} Fotos`} nach «${project.name}» verschoben.`;
+      if (page === 'projects' && !viewer) projectsView.status = message; else setPhotoStatus(message);
+      gallery.selecting = false; gallery.chosen.clear();
+      projectsView.selecting = false; projectsView.chosen.clear();
+      dialog.close();
+    } catch (error) { console.error(error); dialog.error('Zuordnung konnte nicht gespeichert werden.'); }
+  }).then(render);
+  draw();
+}
+
+// Schutz wie Android protectedPhotoPaths: Fotos mit gespeicherten Messdaten oder in einer Messserie.
+async function isProtected(id) {
+  const found = locatePhoto(workspace, id);
+  if (!found) return false;
+  if (found.room.measurementSaved) return true;
+  try {
+    const photo = await getPhoto(db, id);
+    return Object.values(photo.cameraPosition ?? {}).some(value => value != null);
+  } catch { return false; }
+}
+
+async function askDelete(id) {
+  if (busy || exportBusy) return;
+  const trashed = trashedSet().has(id), isLinked = await isProtected(id);
+  if (trashed && isLinked) {
+    appDialog('Mit Messdaten verknüpft', '<p>Dieses Foto gehört zu gespeicherten Messdaten oder einer Messserie. Es bleibt im Papierkorb und kann jederzeit wiederhergestellt werden.</p>', [closeButton('Schliessen')]);
     return;
   }
-  if (page !== 'trash') {
-    const controls = document.createElement('div');
-    controls.className = 'editor-actions photo-selection';
-    controls.innerHTML = '<button class="secondary-button" type="button" data-move-selection>In Projekt verschieben</button><span data-selected-count aria-live="polite"></span>';
-    $('#photos').before(controls);
-    controls.querySelector('button').onclick = () => openMove({ photoIds: [...selection] });
-    updateSelection();
-  }
-  for (const { room, id } of entries) {
+  const message = trashed ? 'Das Original wird dauerhaft aus der App gelöscht. Bereits exportierte Kopien bleiben erhalten.'
+    : isLinked ? 'Das Foto wird im Papierkorb abgelegt. Gespeicherte Messdaten und Messserien bleiben zugänglich.'
+    : 'Das Foto wird im Papierkorb abgelegt und kann wiederhergestellt werden.';
+  appDialog(trashed ? 'Foto endgültig löschen?' : 'Foto löschen?', `<p>${message}</p>`, [closeButton('Abbrechen'), {
+    label: trashed ? 'Endgültig löschen' : 'In den Papierkorb',
+    action: dialog => run(async () => {
+      try {
+        const next = structuredClone(workspace);
+        if (trashed) forgetPhoto(next, id);
+        else next.trashedPhotoIds = [...new Set([...next.trashedPhotoIds, id])];
+        workspace = await writeWorkspace(db, next, [], false, trashed ? [id] : []);
+        if (trashed) { forgetThumb(id); const at = sessionPhotoIds.indexOf(id); if (at >= 0) sessionPhotoIds.splice(at, 1); }
+        if (viewer?.photoId === id) viewer = null;
+        gallery.chosen.delete(id);
+        photoStatus = trashed ? 'Foto gelöscht.' : 'Foto in den Papierkorb gelegt.';
+        dialog.close();
+      } catch (error) { console.error(error); dialog.error('Aktion konnte nicht abgeschlossen werden.'); }
+    }).then(render)
+  }]);
+}
+
+function restorePhoto(id) {
+  run(async () => {
     try {
-      const photo = await getPhoto(db, id);
-      if (token !== loadingPhotos) return;
-      const url = URL.createObjectURL(photo.thumbnail || photo.data);
-      photoURLs.push(url);
-      const card = document.createElement('article');
-      card.className = 'photo-card';
-      card.innerHTML = `<button class="photo-open" aria-label="Bild ansehen: ${escape(photo.name)}"><img class="photo-preview" alt="" loading="lazy"></button><div class="photo-caption"><strong>${escape(photo.name)}</strong><small>${bytes(photo.size)} · Original</small><button class="text-button" data-open>Ansehen</button><button class="text-button" data-share>Original öffnen / teilen</button></div>`;
-      const caption = card.querySelector('.photo-caption');
-      const roomLabel = document.createElement('small'); roomLabel.textContent = room.name; caption.append(roomLabel);
-      const manage = document.createElement('button'); manage.className = 'text-button';
-      manage.textContent = page === 'trash' ? 'Wiederherstellen' : 'Foto bearbeiten';
-      manage.onclick = () => page === 'trash' ? openMove({ photoIds: [id], restore: true }) : openPhotoActions(photo);
-      caption.append(manage);
-      if (page !== 'trash') {
-        const label = document.createElement('label'); const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox'; checkbox.checked = selection.has(id);
-        checkbox.onchange = () => { if (checkbox.checked) selection.add(id); else selection.delete(id); updateSelection(); };
-        label.append(checkbox, ' Auswählen'); caption.append(label);
-      }
-      const img = card.querySelector('img');
-      img.onerror = () => { img.replaceWith(Object.assign(document.createElement('div'), { className: 'photo-preview photo-placeholder', textContent: 'Original ohne Vorschau' })); };
-      img.src = url;
-      for (const button of card.querySelectorAll('.photo-open,[data-open]')) button.onclick = () => { if (!busy) { selectedPhoto = photo; viewerRoomId = room.id; $('#viewer-manage').hidden = page === 'trash'; $('#viewer-measurements').hidden = page === 'trash'; photoViewer.open(photo); } };
-      card.querySelector('[data-share]').onclick = async () => {
-        try {
-          const file = new File([photo.data], photo.name, { type: photo.type });
-          if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] });
-          else download(file, photo.name);
-        } catch (error) { if (error.name !== 'AbortError') report(error); }
-      };
-      $('#photos').append(card);
-    } catch (error) { if (token === loadingPhotos) report(error); }
-  }
+      const next = structuredClone(workspace);
+      next.trashedPhotoIds = next.trashedPhotoIds.filter(entry => entry !== id);
+      workspace = await writeWorkspace(db, next);
+      if (viewer?.photoId === id) viewer = null;
+      photoStatus = 'Foto wiederhergestellt.';
+    } catch (error) { console.error(error); photoStatus = 'Foto konnte nicht wiederhergestellt werden.'; }
+  }).then(render);
+}
+
+// ---------- Projekte (Android ProjectsScreen.kt) ----------
+
+function holdToOpen(element, action) {
+  let timer = 0, held = false;
+  const stop = () => { clearTimeout(timer); timer = 0; };
+  element.addEventListener('pointerdown', () => { held = false; stop(); timer = setTimeout(() => { timer = 0; held = true; action(); }, 500); });
+  for (const type of ['pointerup', 'pointerleave', 'pointercancel']) element.addEventListener(type, stop);
+  element.addEventListener('contextmenu', event => event.preventDefault());
+  element.addEventListener('click', event => { if (held) { event.stopImmediatePropagation(); event.preventDefault(); held = false; } }, true);
+}
+
+function projectMenu(id) {
+  const project = userProjects().find(entry => entry.id === id);
+  if (!project || busy) return;
+  const dialog = appDialog(project.name, '<div class="dialog-options"><button type="button" class="text-button" data-option="edit">Projekt bearbeiten</button><button type="button" class="text-button" data-option="add">Fotos hinzufügen</button><button type="button" class="text-button" data-option="delete">Projekt löschen</button></div>', [closeButton('Schliessen')]);
+  dialog.find('[data-option="edit"]').onclick = () => { dialog.close(); projectBeingEdited = id; openName('rename-project'); };
+  dialog.find('[data-option="add"]').onclick = () => { dialog.close(); assignDialog({ presetProjectId: id }); };
+  dialog.find('[data-option="delete"]').onclick = () => { dialog.close(); deleteProject(id); };
+}
+
+const legacyPhotoIds = roomName => {
+  const trashed = trashedSet(), detached = workspace.projects.find(project => project.id === detachedId);
+  return (detached?.rooms ?? []).filter(room => room.name === roomName).flatMap(room => room.photoIds).filter(id => !trashed.has(id));
+};
+
+function legacyMenu(roomName) {
+  if (busy) return;
+  const dialog = appDialog(roomName, '<div class="dialog-options"><button type="button" class="text-button" data-option="open">Öffnen</button><button type="button" class="text-button" data-option="move">In Projekt verschieben</button></div>', [closeButton('Schliessen')]);
+  dialog.find('[data-option="open"]').onclick = () => { dialog.close(); openCapture(null, { legacyName: roomName, parent: 'projects' }); };
+  dialog.find('[data-option="move"]').onclick = () => { dialog.close(); assignDialog({ preselected: legacyPhotoIds(roomName) }); };
+}
+
+function bindProjects() {
+  const main = $('#main');
+  main.querySelectorAll('[data-open-project]').forEach(button => {
+    holdToOpen(button, () => projectMenu(button.dataset.openProject));
+    button.onclick = () => openCapture(button.dataset.openProject, { parent: 'projects' });
+  });
+  main.querySelectorAll('[data-project-menu]').forEach(button => { button.onclick = () => projectMenu(button.dataset.projectMenu); });
+  main.querySelectorAll('[data-legacy-menu]').forEach(button => { button.onclick = () => legacyMenu(button.dataset.legacyMenu); });
+  const select = main.querySelector('[data-legacy-select]');
+  if (select) select.onclick = () => { projectsView.selecting = true; projectsView.chosen.clear(); render(); };
+  main.querySelectorAll('[data-legacy-toggle]').forEach(button => {
+    button.onclick = () => {
+      const roomName = button.dataset.legacyToggle;
+      if (projectsView.chosen.has(roomName)) projectsView.chosen.delete(roomName); else projectsView.chosen.add(roomName);
+      const chosen = projectsView.chosen.has(roomName);
+      button.setAttribute('aria-pressed', String(chosen));
+      button.querySelector('span').textContent = chosen ? '☑' : '☐';
+      main.querySelector('[data-move-count]').textContent = `${projectsView.chosen.size} ausgewählt`;
+      main.querySelector('[data-move-selected]').disabled = !projectsView.chosen.size;
+    };
+  });
+  const move = main.querySelector('[data-move-selected]');
+  if (move) move.onclick = () => assignDialog({ preselected: [...projectsView.chosen].flatMap(legacyPhotoIds) });
+  const cancel = main.querySelector('[data-move-cancel]');
+  if (cancel) cancel.onclick = () => { projectsView.selecting = false; projectsView.chosen.clear(); render(); };
 }
 
 function openName(mode) {
@@ -265,11 +732,12 @@ $('#name-form').onsubmit = event => {
     }
     workspace = await writeWorkspace(db, next);
     projectId = nextProject; roomId = nextRoom;
+    const parent = page === 'projects' ? 'projects' : 'dashboard';
     page = nameMode === 'rename-project' ? 'projects' : 'gallery'; editing = false;
     dirty = false;
     $('#name-dialog').close();
     // Wie Android: nach «Anlegen» sofort die Aufnahmeseite des neuen Projekts.
-    if (nameMode === 'project') { resetCapture(nextProject); page = 'captures'; }
+    if (nameMode === 'project') { resetCapture(nextProject, { parent }); viewer = null; page = 'captures'; }
     render();
   }, '#name-error');
 };
@@ -289,28 +757,28 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
 $('#open-help').onclick = () => $('#help-dialog').showModal();
 
 function openProject(id) {
-  openCapture(id);
+  openCapture(id, { parent: 'projects' });
 }
 
 // ---------- Aufnahmeseite wie Android v2.6.9 (MainActivity.kt, CaptureMeasurements.kt) ----------
 
-function resetCapture(id) {
-  capture = { projectId: id, roomName: '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
+// Android openCapture(project, room, legacyName): Formular leer, Raumname ggf. vom bisherigen Raum.
+function resetCapture(id, { legacyName = null, parent = 'dashboard' } = {}) {
+  capture = { projectId: id, legacyName, parent, roomName: legacyName ?? '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
   captureCardStatus.clear(); captureEditing.clear();
   if (id) { projectId = id; roomId = undefined; }
 }
 
-function openCapture(id) {
+function openCapture(id, options = {}) {
   if (busy || !leaveEditor()) return;
-  resetCapture(id);
-  dirty = false; editing = false; selection.clear();
+  resetCapture(id, { parent: page === 'projects' ? 'projects' : 'dashboard', ...options });
+  dirty = false; editing = false; selection.clear(); viewer = null;
   page = 'captures';
   render();
   window.scrollTo(0, 0);
 }
 
 const captureProject = () => userProjects().find(p => p.id === capture.projectId);
-const sameName = (a, b) => String(a).trim().toLocaleLowerCase('de-CH') === String(b).trim().toLocaleLowerCase('de-CH');
 
 // Werte eines bestehenden Projektraums ins Formular (Android fieldsForRoom); sonst leere Felder.
 function fieldsForRoom(project, roomName) {
@@ -437,11 +905,13 @@ function shootCapture() {
       // Raum, Raumwerte und Foto in einem Schreibvorgang: bei Fehlern entsteht kein leerer Raum.
       const next = structuredClone(workspace), room = captureRoom(next, prepared);
       if (prepared.hasValues) storeCaptureValues(room, prepared, false);
+      const capturedAt = new Date().toISOString();
       const photo = { id: uid(), name: file.name, type: file.type || 'image/jpeg', size: file.size, data: file,
-        thumbnail: await thumbnail(file), cameraPosition: { ...prepared.camera }, capturedAt: new Date().toISOString() };
+        thumbnail: await thumbnail(file), cameraPosition: { ...prepared.camera }, capturedAt };
       room.photoIds.push(photo.id);
       if (!room.primaryPhotoId) room.primaryPhotoId = photo.id;
-      room.updatedAt = new Date().toISOString();
+      room.updatedAt = capturedAt;
+      next.photoIndex[photo.id] = { name: photo.name, capturedAt };
       workspace = await writeWorkspace(db, next, [photo]);
       sessionPhotoIds.unshift(photo.id);
       if (prepared.projectId) { projectId = prepared.projectId; roomId = room.id; }
@@ -455,18 +925,21 @@ function shootCapture() {
   }).then(render);
 }
 
-// Fotos der Seite: mit Projekt alle Fotos des Projekts, ohne Projekt nur die Aufnahmen dieser Sitzung.
+// Fotos der Seite: mit Projekt alle Fotos des Projekts, bei einem bisherigen Raum dessen Fotos,
+// sonst nur die Aufnahmen dieser Sitzung. Fotos im Papierkorb erscheinen nicht.
 function captureEntries() {
-  const rooms = new Map();
-  for (const project of workspace.projects) if (project.id !== trashId) for (const room of project.rooms) for (const id of room.photoIds) rooms.set(id, room);
+  const rooms = new Map(), trashed = trashedSet();
+  for (const project of workspace.projects) for (const room of project.rooms) for (const id of room.photoIds) if (!trashed.has(id)) rooms.set(id, { room, project });
   const project = captureProject();
   let ids;
-  if (project) {
-    const own = project.rooms.flatMap(room => room.photoIds), inProject = new Set(own);
-    const recent = sessionPhotoIds.filter(id => inProject.has(id)), seen = new Set(recent);
-    ids = [...recent, ...own.filter(id => !seen.has(id)).reverse()];
+  if (project || capture.legacyName != null) {
+    const own = project ? project.rooms.flatMap(room => room.photoIds) : legacyPhotoIds(capture.legacyName);
+    const inScope = new Set(own.filter(id => rooms.has(id)));
+    const recent = sessionPhotoIds.filter(id => inScope.has(id)), seen = new Set(recent);
+    const older = photoEntries({}).filter(entry => inScope.has(entry.id) && !seen.has(entry.id)).map(entry => entry.id);
+    ids = [...recent, ...older];
   } else ids = sessionPhotoIds.filter(id => rooms.has(id));
-  return ids.map(id => ({ id, roomId: rooms.get(id).id, roomName: rooms.get(id).name,
+  return ids.map(id => ({ id, roomId: rooms.get(id).room.id, roomName: rooms.get(id).room.name,
     editing: captureEditing.has(id) ? captureEditing.get(id) : null, status: captureCardStatus.get(id) || '' }));
 }
 
@@ -475,24 +948,12 @@ const androidDate = value => {
   return Number.isFinite(d.getTime()) ? `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} · ${two(d.getHours())}:${two(d.getMinutes())}` : '';
 };
 
-// Raumname des Fotos ändern (Android saveRoomName): Projektraum umbenennen, ohne Projekt leer = «Ohne Raumname».
+// Raumname auf der Fotokarte (Android PhotoCard → saveRoomName).
 function renameCaptureRoom(photoId, value) {
   if (busy) return;
   run(async () => {
     let saved = false;
-    try {
-      const next = structuredClone(workspace);
-      const project = next.projects.find(p => p.id !== trashId && p.rooms.some(r => r.photoIds.includes(photoId)));
-      const room = project?.rooms.find(r => r.photoIds.includes(photoId));
-      let roomName = String(value).trim();
-      if (project?.id === detachedId && !roomName) roomName = 'Ohne Raumname';
-      const taken = project && project.id !== detachedId && project.rooms.some(r => r.id !== room.id && sameName(r.name, roomName));
-      if (room && roomName && roomName.length <= 200 && !taken) {
-        room.name = roomName;
-        workspace = await writeWorkspace(db, next);
-        saved = true;
-      }
-    } catch (error) { console.error(error); }
+    try { saved = await savePhotoRoomName(photoId, value); } catch (error) { console.error(error); }
     captureCardStatus.set(photoId, saved ? 'Gespeichert ✓' : 'Speichern fehlgeschlagen');
     if (saved) captureEditing.delete(photoId); else captureEditing.set(photoId, String(value));
   }).then(render);
@@ -525,7 +986,12 @@ function bindCapture(entries, token) {
     more.textContent = capture.more ? 'Weitere Messwerte ausblenden' : 'Weitere Messwerte';
     more.setAttribute('aria-expanded', String(capture.more));
   };
-  main.querySelector('[data-capture-back]').onclick = () => navigate(captureProject() ? 'projects' : 'dashboard');
+  main.querySelector('[data-capture-back]').onclick = () => navigate(capture.parent === 'projects' ? 'projects' : 'dashboard');
+  // Android: aus einem Projekt nur dessen Fotos, sonst alle; Zurück führt zur Aufnahmeseite bzw. dorthin, woher sie kam.
+  main.querySelector('[data-capture-gallery]').onclick = () => {
+    const project = captureProject();
+    openGallery(project ? 'captures' : capture.parent, project?.id ?? null);
+  };
   if (saveButton) saveButton.onclick = saveCaptureValues;
   main.querySelector('[data-capture-check]').onclick = checkCaptureCamera;
   main.querySelector('[data-capture-shoot]').onclick = shootCapture;
@@ -544,146 +1010,52 @@ function bindCapture(entries, token) {
       show(true);
     };
     card.querySelector('[data-capture-rename]').onclick = startEdit;
-    const label = card.querySelector('[data-capture-name]');
-    let pressTimer = 0;
-    const stopPress = () => { clearTimeout(pressTimer); pressTimer = 0; };
-    label.addEventListener('pointerdown', () => { stopPress(); pressTimer = setTimeout(() => { pressTimer = 0; startEdit(); }, 500); });
-    for (const type of ['pointerup', 'pointerleave', 'pointercancel']) label.addEventListener(type, stopPress);
-    label.addEventListener('contextmenu', event => event.preventDefault());
+    holdToOpen(card.querySelector('[data-capture-name]'), startEdit);
     card.querySelector('[data-capture-edit-cancel]').onclick = () => { captureEditing.delete(entry.id); show(false); };
     card.querySelector('[data-capture-edit-save]').onclick = () => renameCaptureRoom(entry.id, card.querySelector('[data-capture-edit]').value);
+    card.querySelector('[data-capture-open]').onclick = () => openViewer(entry.id);
+    card.querySelector('[data-capture-date]').textContent = photoDate(entry.id);
   }
   fillCaptureCards(entries, token);
 }
 
 async function fillCaptureCards(entries, token) {
   for (const entry of entries) {
+    const img = document.querySelector(`[data-capture-photo="${entry.id}"] img`);
+    if (!img) continue;
     try {
-      const photo = await getPhoto(db, entry.id);
+      const url = await thumbURL(entry.id);
       if (token !== loadingPhotos) return;
-      const card = document.querySelector(`[data-capture-photo="${entry.id}"]`);
-      if (!card) continue;
-      const url = URL.createObjectURL(photo.thumbnail || photo.data);
-      photoURLs.push(url);
-      const img = card.querySelector('img');
-      img.onerror = () => { img.replaceWith(Object.assign(document.createElement('div'), { className: 'photo-preview photo-placeholder', textContent: 'Original ohne Vorschau' })); };
       img.src = url;
-      card.querySelector('[data-capture-date]').textContent = photo.capturedAt ? androidDate(photo.capturedAt) : '';
-      card.querySelector('[data-capture-open]').onclick = () => {
-        if (busy) return;
-        selectedPhoto = photo; viewerRoomId = entry.roomId;
-        $('#viewer-manage').hidden = false; $('#viewer-measurements').hidden = false;
-        photoViewer.open(photo);
-      };
-    } catch (error) { if (token === loadingPhotos) report(error); }
+    } catch (error) {
+      if (token !== loadingPhotos) return;
+      img.replaceWith(Object.assign(document.createElement('div'), { className: 'photo-preview photo-placeholder', textContent: 'Original ohne Vorschau' }));
+    }
   }
 }
 
+// Android «Projekt löschen?»: Fotos und Messdaten bleiben unter «Bisherige Räume».
 function deleteProject(id) {
   if (busy || !leaveEditor()) return;
   const project = userProjects().find(p => p.id === id);
-  if (!project || !confirm('«' + project.name + '» löschen? Räume, Fotos und Messwerte bleiben unter «Bisherige Räume» erhalten.')) return;
-  run(async () => {
-    const next = structuredClone(workspace);
-    const removed = next.projects.find(p => p.id === id);
-    if (removed.rooms.length) systemProject(next, detachedId).rooms.push(...removed.rooms);
-    next.projects = next.projects.filter(p => p.id !== id);
-    workspace = await writeWorkspace(db, next);
-    if (projectId === id) { projectId = userProjects()[0]?.id; roomId = currentProject()?.rooms[0]?.id; }
-    dirty = false;
-    selection.clear();
-    render();
-  });
+  if (!project) return;
+  const dialog = appDialog('Projekt löschen?', `<p>«${escape(project.name)}» wird entfernt. Die Fotos und Messdaten bleiben unter «Bisherige Räume» erhalten.</p>`, [closeButton('Abbrechen'), {
+    label: 'Projekt löschen',
+    action: () => run(async () => {
+      try {
+        const next = structuredClone(workspace);
+        const removed = next.projects.find(p => p.id === id);
+        const withPhotos = removed.rooms.filter(room => room.photoIds.length);
+        if (withPhotos.length) systemProject(next, detachedId).rooms.push(...withPhotos);
+        next.projects = next.projects.filter(p => p.id !== id);
+        workspace = await writeWorkspace(db, next);
+        if (projectId === id) { projectId = userProjects()[0]?.id; roomId = currentProject()?.rooms[0]?.id; }
+        if (capture.projectId === id) resetCapture(null);
+        dialog.close();
+      } catch (error) { console.error(error); dialog.error('Aktion konnte nicht abgeschlossen werden.'); }
+    }).then(render)
+  }]);
 }
-
-function updateSelection() {
-  document.querySelector('[data-move-selection]').disabled = selection.size === 0;
-  document.querySelector('[data-selected-count]').textContent = selection.size + ' ausgewählt';
-}
-
-function openMove(request) {
-  if (busy || !leaveEditor()) return;
-  const projects = userProjects().filter(p => request.roomId
-    ? !p.rooms.some(r => r.id === request.roomId)
-    : request.photoIds.some(id => !p.rooms.some(r => r.photoIds.includes(id))));
-  if (!projects.length && !request.restore) { notify('Es gibt kein anderes Zielprojekt. Lege bei Bedarf ein neues Projekt an.', true); return; }
-  moveRequest = request;
-  $('#move-title').textContent = request.restore ? 'Foto wiederherstellen' : 'In Projekt verschieben';
-  $('#move-summary').textContent = request.roomId ? 'Der ganze Raum wird mit Fotos und Messwerten verschoben.'
-    : request.photoIds.length + ' Aufnahme(n). Raumnamen und Messwerte werden übernommen.';
-  $('#move-target').replaceChildren(...projects.map(project => new Option(project.name, project.id)));
-  if (request.restore) $('#move-target').prepend(new Option('Bisherige Räume', detachedId, true, true));
-  $('#move-error').textContent = '';
-  $('#move-dialog').showModal();
-}
-
-$('#move-form').onsubmit = event => {
-  event.preventDefault();
-  run(async () => {
-    const next = structuredClone(workspace), id = $('#move-target').value;
-    const destination = id === detachedId ? systemProject(next, detachedId) : next.projects.find(p => p.id === id);
-    if (!destination) throw new Error('Das Zielprojekt fehlt.');
-    if (moveRequest.roomId) {
-      const source = next.projects.find(p => p.rooms.some(r => r.id === moveRequest.roomId));
-      const room = source.rooms.find(r => r.id === moveRequest.roomId);
-      source.rooms = source.rooms.filter(r => r.id !== room.id);
-      destination.rooms.push(room);
-    } else {
-      movePhotos(next, moveRequest.photoIds, destination);
-    }
-    workspace = await writeWorkspace(db, next);
-    if (currentRoom() && !currentProject()?.rooms.some(r => r.id === roomId)) roomId = currentProject()?.rooms[0]?.id;
-    selection.clear();
-    dirty = false;
-    $('#move-dialog').close();
-    render();
-    notify(moveRequest.restore ? 'Foto wiederhergestellt.' : 'Zuordnung gespeichert.');
-  }, '#move-error');
-};
-
-function openPhotoActions(photo) {
-  if (busy || !leaveEditor()) return;
-  selectedPhoto = photo;
-  $('#photo-name').value = photo.name;
-  for (const key of cameraFields) $('#photo-' + key).value = asCentimetres(photo.cameraPosition?.[key]);
-  $('#photo-action-error').textContent = '';
-  $('#photo-actions').showModal();
-}
-
-$('#viewer-manage').onclick = () => {
-  $('#photo-viewer').close();
-  if (selectedPhoto) openPhotoActions(selectedPhoto);
-};
-$('#photo-name-form').onsubmit = event => {
-  event.preventDefault();
-  run(async () => {
-    const photoName = $('#photo-name').value.trim();
-    if (!photoName || /[\\/]/.test(photoName)) throw new Error('Gib einen Dateinamen ohne Schrägstriche ein.');
-    const cameraPosition = Object.fromEntries(cameraFields.map(key => [key, centimetres($('#photo-' + key).value, mayBeZero(key))]));
-    const photo = { ...selectedPhoto, name: photoName, cameraPosition, renamed: selectedPhoto.renamed || photoName !== selectedPhoto.name };
-    workspace = await writeWorkspace(db, workspace, [photo]);
-    photoNames.set(photo.id, photo.name);
-    $('#photo-actions').close();
-    render();
-    notify('Dateiname gespeichert.');
-  }, '#photo-action-error');
-};
-$('#photo-move').onclick = () => {
-  $('#photo-actions').close();
-  openMove({ photoIds: [selectedPhoto.id] });
-};
-$('#photo-trash').onclick = () => {
-  if (!confirm('Dieses Foto in den Papierkorb verschieben?')) return;
-  run(async () => {
-    const next = structuredClone(workspace);
-    movePhotos(next, [selectedPhoto.id], systemProject(next, trashId));
-    workspace = await writeWorkspace(db, next);
-    selection.delete(selectedPhoto.id);
-    $('#photo-actions').close();
-    render();
-    notify('Foto in den Papierkorb verschoben.');
-  }, '#photo-action-error');
-};
 
 async function thumbnail(file) {
   let bitmap;
@@ -734,6 +1106,7 @@ async function storePhotos(files, targetId, orUnassigned = false) {
       size: file.size, data: file, thumbnail: await thumbnail(file),
       cameraPosition: Object.fromEntries(cameraFields.map(key => [key, target[key]])), capturedAt: new Date().toISOString() };
     target.photoIds.push(photo.id);
+    next.photoIndex[photo.id] = { name: photo.name, capturedAt: photo.capturedAt };
     photos.push(photo);
   }
   target.updatedAt = new Date().toISOString();
@@ -787,10 +1160,12 @@ async function exportIncremental() {
     const entries=[], pending=[], known=new Set(workspace.exportHistory), nextNames=new Map();
     let skipped=0;
     const safe=value=>String(value).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').replace(/^\.+$/,'_').trim().slice(0,160)||'Ohne Name';
+    const trashed=trashedSet();
     for(const project of workspace.projects.filter(p => p.id !== trashId)){
       for(const room of project.rooms){
         const folder=`Ausmass/${safe(project.name)}_${project.id.slice(0,8)}/${safe(room.name)}_${room.id.slice(0,8)}`;
         for(const id of room.photoIds){
+          if(trashed.has(id))continue;
           const photo=await getPhoto(db,id), filename=`${id.slice(0,8)}_${safe(photo.name)}`;
           nextNames.set(id,filename);
           const key=JSON.stringify([project.id,project.name,room.id,room.name,id,photo.name]);
@@ -844,7 +1219,8 @@ $('#export-backup').onclick = () => {
     for (const room of next.projects.flatMap(p => p.rooms)) {
       for (const id of room.photoIds) {
         const photo = await getPhoto(db, id);
-        photos.push({ id, name: photo.name, type: photo.type, size: photo.size, cameraPosition: photo.cameraPosition, renamed: photo.renamed });
+        photos.push({ id, name: photo.name, type: photo.type, size: photo.size, cameraPosition: photo.cameraPosition, renamed: photo.renamed,
+          capturedAt: photo.capturedAt ?? next.photoIndex[id]?.capturedAt ?? null });
         entries.push([`photos/${id}`, new Uint8Array(await photo.data.arrayBuffer())]);
       }
     }
@@ -878,6 +1254,8 @@ $('#restore-input').onchange = event => {
     const rooms = restored.workspace.projects.flatMap(p => p.rooms);
     if (!confirm(`Geprüfte Sicherung: ${restored.workspace.projects.length} Projekte, ${rooms.length} Räume, ${restored.photos.length} Bilder.\n\nAlle bisherigen Ausmass-Daten auf diesem Gerät ersetzen? Nicht gespeicherte Änderungen werden verworfen.`)) return;
     workspace = await writeWorkspace(db, restored.workspace, restored.photos, true);
+    for (const id of [...thumbs.keys()]) forgetThumb(id);
+    sessionPhotoIds.length = 0; viewer = null; resetCapture(null);
     projectId = userProjects()[0]?.id;
     roomId = currentProject()?.rooms[0]?.id;
     page = 'measurements'; editing = false;

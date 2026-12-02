@@ -3,7 +3,8 @@ export const isPanoramaShape = (width, height) => width > 0 && height > 0 && Mat
 export const clampView = ({ yaw = 0, pitch = 0, fov = 75 }) => ({
   yaw: ((yaw % 360) + 360) % 360,
   pitch: Math.max(-85, Math.min(85, pitch)),
-  fov: Math.max(35, Math.min(110, fov))
+  // Zoombereich wie der Android-Viewer (PanoramaView.kt: 20° bis 95°).
+  fov: Math.max(20, Math.min(95, fov))
 });
 
 // CPU equivalent of the shader, used to verify orientation against image pixels.
