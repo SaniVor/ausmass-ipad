@@ -184,7 +184,7 @@ export const emptyMeasurement = () => cleanMeasurement({}, new Set(), '');
 
 // Unzulässige Zeichen wie Android ersetzen (zusätzlich «\», das in iPad-Pfaden nicht vorkommen darf).
 export function safePathPart(value) {
-  return String(value).trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'Ohne Raumname';
+  return String(value).trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim().replace(/^\.+$/, '_') || 'Ohne Raumname';
 }
 
 // Android exportFolder: «<Projekt(22)> – <Raum(22)> [Kennung]».
@@ -213,7 +213,8 @@ export function exportPlace(workspace, photoId) {
     const room = project.rooms.find(entry => entry.photoIds.includes(photoId));
     if (!room) continue;
     const folder = project.id === DETACHED_ID ? null : exportFolder(project, room);
-    const nameOf = id => workspace.photoIndex[id]?.name || `${id}.jpg`;
+    // Dateinamen importierter Bilder ebenfalls bereinigen (Android-Namen theta_<ms>.jpg bleiben unverändert).
+    const nameOf = id => (workspace.photoIndex[id]?.name || `${id}.jpg`).replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '_');
     // Fotos im selben Zielordner mit gleichem Dateinamen (z. B. zurückgesetzter Kamerazähler) erhalten die Kennung angehängt.
     const neighbours = folder != null ? room.photoIds : project.rooms.filter(entry => entry.name === room.name).flatMap(entry => entry.photoIds);
     const clash = neighbours.some(id => id !== photoId && nameOf(id).toLowerCase() === nameOf(photoId).toLowerCase());

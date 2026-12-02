@@ -1,10 +1,11 @@
-import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, planExport, MEASUREMENT_LENGTHS } from './core.js';
+import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
+  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace, getPhoto } from './db.js';
 import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
 import { renderAndroidScreen, CAPTURE_LABELS, galleryCountText, galleryEmptyText } from './android-screens.js';
-import { cameraStatus, takePicture, latestPhoto } from './theta.js';
+import { cameraStatus, takePicture, releasePhoto, directExport } from './theta.js';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -22,6 +23,9 @@ let projectsView = { selecting: false, chosen: new Set(), status: '' };
 let viewer = null, viewerHandle = null, photoStatus = '', exportBusy = false;
 // Messblatt eines Fotos (Android MeasurementEditorScreen); liegt über Viewer bzw. Messungen-Liste.
 let sheet = null;
+// THETA-Status, Export und Einstellungen wie Android (eigene Statuszeilen, Zurück-Ziel des Exports).
+let thetaStatus = '', exportStatus = '', exportParent = 'dashboard', offlineStatus = 'Offline wird vorbereitet …';
+const VERSION = '2.6.9 (iPad)';
 const thumbs = new Map();
 const userProjects = () => workspace.projects.filter(isUserProject);
 const cameraFields = ['f1Mm','f4Mm','f5Mm'];
@@ -66,9 +70,6 @@ async function run(action, errorElement) {
     busy = false;
     for (const [el, disabled] of controls) if (el.isConnected) el.disabled = disabled;
     $('#main').setAttribute('aria-busy', 'false');
-    $('#add-room').disabled = !db || !currentProject();
-    $('#add-project').disabled = !db;
-    $('#project-select').disabled = !db || !userProjects().length;
   }
 }
 
@@ -76,43 +77,17 @@ function leaveEditor() {
   return !dirty || confirm('Nicht gespeicherte Änderungen verwerfen?');
 }
 
-function renderNavigation() {
-  document.querySelectorAll('[data-page]').forEach(button => button.setAttribute('aria-current',button.dataset.page === page ? 'page' : 'false'));
-  const project = currentProject();
-  const projects = userProjects();
-  $('#project-select').innerHTML = projects.length
-    ? ['<option value="" hidden>Projekt wählen</option>', ...projects.map(p => `<option value="${p.id}" ${p.id === projectId ? 'selected' : ''}>${escape(p.name)}</option>`)].join('')
-    : '<option>Noch kein Projekt</option>';
-  $('#project-select').value = projects.some(p => p.id === projectId) ? projectId : '';
-  $('#project-select').disabled = !projects.length || !db;
-  $('#add-room').disabled = !project || !db;
-  $('#room-count').textContent = project?.rooms.length || 0;
-  const trashed = trashedSet(), count = room => room.photoIds.filter(id => !trashed.has(id)).length;
-  $('#room-list').innerHTML = project?.rooms.length ? project.rooms.map(room => `
-    <button class="room-link" data-room="${room.id}" ${room.id === roomId ? 'aria-current="page"' : ''}>
-      <span class="room-symbol" aria-hidden="true">⌑</span><span><span class="room-name">${escape(room.name)}</span>
-      <small>${count(room)} ${count(room) === 1 ? 'Foto' : 'Fotos'} · ${room.widthMm && room.depthMm ? `${number(room.widthMm)} × ${number(room.depthMm)} mm` : 'Masse noch offen'}</small></span>
-    </button>`).join('') : '<p class="sidebar-empty">Hier finden deine Räume ihren Platz.</p>';
-  $('#room-list').querySelectorAll('[data-room]').forEach(button => button.onclick = () => {
-    if (busy || !leaveEditor()) return;
-    roomId = button.dataset.room;
-    page = 'gallery'; editing = false; selection.clear(); viewer = null; sheet = null;
-    dirty = false;
-    render();
-    $('#main').focus({ preventScroll: true });
-  });
-}
-
+// Vollbildseiten wie Android (AppScreen.kt); jede Seite führt mit dem Link oben rechts zurück.
 function navigate(next) {
   if (busy || !leaveEditor()) return;
   if (next === 'all-photos') { openGallery('dashboard', null); return; }
   if (next === 'projects' && page !== 'projects') projectsView = { selecting: false, chosen: new Set(), status: '' };
+  if (next === 'theta' && page !== 'theta') thetaStatus = '';
+  if (next === 'export' && page !== 'export') { exportStatus = ''; exportParent = 'dashboard'; }
   dirty=false; editing=false; selection.clear(); viewer = null; sheet = null; page=next; render(); window.scrollTo(0,0);
 }
-document.querySelectorAll('[data-page]').forEach(button=>button.onclick=()=>navigate(button.dataset.page));
 
 function render() {
-  renderNavigation();
   viewerHandle?.dispose(); viewerHandle = null;
   photoURLs.forEach(URL.revokeObjectURL); photoURLs=[];
   const token=++loadingPhotos, room=currentRoom();
@@ -122,27 +97,22 @@ function render() {
     navigate,
     newCapture: () => openCapture(null),
     thetaCheck,
-    thetaCapture,
     create:openName,
     openProject,
     renameProject: id => { projectBeingEdited = id; openName('rename-project'); },
-    rename:()=>openName('rename'),
-    importPhotos:()=>$('#photo-input').click(),
-    backup:()=>$('#open-backup').click(),
-    help:()=>$('#open-help').click(),
-    export:exportIncremental
+    importPhotos: () => importPhotos(null),
+    backup: openBackup,
+    help: () => $('#help-dialog').showModal(),
+    export: exportIncremental
   }});
   if (views.sheet) { bindSheet(); return; }
   if (views.viewer) { bindViewer(views.viewer); return; }
   if (page === 'captures') bindCapture(entries, token);
   if (page === 'all-photos') bindGallery(views.gallery, token);
-  if (page === 'gallery' && room) {
-    bindTiles($('#main'), views.roomItems, token, {});
-    const open = $('#main [data-room-sheet]');
-    if (open) open.onclick = () => views.roomItems.length ? openSheet(views.roomItems[0].id) : navigate('measurements');
-  }
   if (page === 'projects') bindProjects();
   if (page === 'measurements') $('#main').querySelectorAll('[data-sheet-photo]').forEach(button => { button.onclick = () => openSheet(button.dataset.sheetPhoto); });
+  if (page === 'export') { const back = $('#main [data-export-back]'); if (back) back.onclick = () => navigate(exportParent); }
+  if (page === 'settings') { const update = $('#main [data-update-app]'); if (update) update.onclick = updateApp; }
 }
 
 // ---------- Fotos: Lage, Papierkorb, Vorschau ----------
@@ -280,6 +250,8 @@ function bindGallery(view, token) {
   if (trashButton) trashButton.onclick = () => { gallery = { ...gallery, trash: true, query: '', selecting: false, chosen: new Set() }; photoStatus = ''; render(); };
   const select = main.querySelector('[data-gallery-select]');
   if (select) select.onclick = () => { gallery.selecting = true; gallery.chosen.clear(); render(); };
+  const importer = main.querySelector('[data-gallery-import]');
+  if (importer) importer.onclick = () => importPhotos(gallery.projectId);
   const move = main.querySelector('[data-move-selected]');
   if (move) move.onclick = () => assignDialog({ preselected: [...gallery.chosen] });
   const cancel = main.querySelector('[data-move-cancel]');
@@ -393,11 +365,10 @@ function buildViews(room) {
     return { gallery: { trash: gallery.trash, selecting: gallery.selecting, chosenCount: gallery.chosen.size, query: gallery.query,
       items, visible: items.filter(item => matchesQuery(item, gallery.query)).length, status: photoStatus, exportBusy } };
   }
-  if (page === 'gallery' && room) {
-    const trashed = trashedSet(), found = locatePhoto(workspace, room.photoIds[0]);
-    const items = photoEntries({}).filter(entry => entry.room.id === room.id && !trashed.has(entry.id)).map(entry => tileItem(entry));
-    return { roomItems: items, photoStatus, exportBusy, found };
-  }
+  if (page === 'dashboard') return { dashboard: dashboardSummary() };
+  if (page === 'theta') return { theta: { status: thetaStatus, camera: theta.state === 'connected' ? theta.camera : null, native: !!directExport } };
+  if (page === 'export') return { exportPage: { status: exportStatus, direct: !!directExport, backLabel: exportParent === 'captures' ? 'Aufnahmen' : exportParent === 'projects' ? 'Projekte' : 'Dashboard' } };
+  if (page === 'settings') return { settings: { version: VERSION, native: !!directExport, offline: offlineStatus, update: !!waitingWorker } };
   if (page === 'projects') {
     const trashed = trashedSet(), detached = workspace.projects.find(project => project.id === detachedId);
     const names = [...new Set((detached?.rooms ?? []).filter(entry => entry.photoIds.some(id => !trashed.has(id))).map(entry => entry.name))]
@@ -406,6 +377,16 @@ function buildViews(room) {
     return { projects: { projects: userProjects(), legacyNames: names, selecting: projectsView.selecting, chosen: projectsView.chosen, status: projectsView.status } };
   }
   return {};
+}
+
+// Android loadDashboardSummary: Räume = Projekträume + Raumnamen ohne Projekt (ohne «Ohne Raumname»),
+// Aufnahmen ohne Papierkorb, letzte Aufnahme nach Zeit.
+function dashboardSummary() {
+  const active = photoEntries({});
+  const legacy = new Set(active.filter(entry => entry.project.id === detachedId).map(entry => entry.room.name).filter(roomName => roomName.trim() && roomName !== 'Ohne Raumname'));
+  const rooms = legacy.size + userProjects().reduce((sum, project) => sum + project.rooms.length, 0);
+  const latest = active.find(entry => Number.isFinite(entry.time));
+  return { rooms, photos: active.length, latest: latest ? androidDate(new Date(latest.time).toISOString()) : '' };
 }
 
 // ---------- App-eigene Dialoge (Android AlertDialog) ----------
@@ -691,8 +672,23 @@ function saveSheet() {
   }).then(() => { render(); window.scrollTo(0, 0); });
 }
 
-// Direkter Export folgt mit der nativen Brücke (Paket 4); ohne Brücke kein automatischer Export.
-async function exportAfterSheet() { return null; }
+// Android nach «Ausmassdaten speichern»: messdaten.json und kameraposition.json (auch leer, wenn vorher Werte da waren).
+// Ohne Brücke kein automatischer Export (null).
+async function exportAfterSheet(photoId, before) {
+  if (!directExport) return null;
+  const place = exportPlace(workspace, photoId);
+  if (!place) return false;
+  let ok = true;
+  const m = place.measurement;
+  try {
+    if (hasMeasurementValues(m)) await writeJson(place.data, measurementJson(place.photoName, secondaryName(workspace, m), place.roomName, m));
+  } catch (error) { console.error(error); ok = false; }
+  try {
+    if (hasCameraValues(m) || hasCameraValues(before)) await writeJson(place.camera, cameraJson(place.photoName, place.roomName, m));
+  } catch (error) { console.error(error); ok = false; }
+  diagnose(`Ausmassdaten speichern OK: ${place.photoName}, Export=${ok}`);
+  return ok;
+}
 
 async function askDelete(id) {
   if (busy || exportBusy) return;
@@ -793,76 +789,46 @@ function bindProjects() {
   if (cancel) cancel.onclick = () => { projectsView.selecting = false; projectsView.chosen.clear(); render(); };
 }
 
+// Projekt anlegen bzw. bearbeiten wie Android: «Firma und Strasse», höchstens 100 Zeichen, ohne Platzhalter.
 function openName(mode) {
   if (!db || busy || !leaveEditor()) return;
   nameMode = mode;
   const renamingProject = mode === 'rename-project';
-  const renaming = renamingProject || mode === 'rename';
-  $('#name-title').textContent = mode === 'project' ? 'Neues Projekt' : renamingProject ? 'Projekt bearbeiten' : renaming ? 'Raumname bearbeiten' : 'Neuer Raum';
-  // Projekt wie Android: «Firma und Strasse», höchstens 100 Zeichen, ohne Platzhalter.
-  const projectName = mode === 'project' || renamingProject;
-  $('#name-label').textContent = projectName ? 'Firma und Strasse' : 'Raumname';
-  $('#name-form button[type="submit"]').textContent = renaming ? 'Speichern' : 'Anlegen';
-  $('#entry-name').placeholder = projectName ? '' : 'z. B. Bad 1. Obergeschoss';
-  $('#entry-name').maxLength = projectName ? 100 : 200;
-  $('#entry-name').value = renamingProject ? userProjects().find(p => p.id === projectBeingEdited).name : renaming ? currentRoom().name : '';
+  $('#name-title').textContent = renamingProject ? 'Projekt bearbeiten' : 'Neues Projekt';
+  $('#name-label').textContent = 'Firma und Strasse';
+  $('#name-form button[type="submit"]').textContent = renamingProject ? 'Speichern' : 'Anlegen';
+  $('#entry-name').placeholder = '';
+  $('#entry-name').maxLength = 100;
+  $('#entry-name').value = renamingProject ? userProjects().find(p => p.id === projectBeingEdited).name : '';
   $('#name-error').textContent = '';
   $('#name-dialog').showModal();
   $('#entry-name').focus();
 }
 
-$('#add-project').onclick = () => openName('project');
-$('#add-room').onclick = () => openName('room');
 $('#name-form').onsubmit = event => {
   event.preventDefault();
   run(async () => {
     const next = structuredClone(workspace), entryName = name($('#entry-name').value);
-    let nextProject = projectId, nextRoom;
-    if (nameMode === 'project' || nameMode === 'rename-project') {
-      // Vergleichsregel wie ProjectStore.kt: gleicher Name ohne Gross-/Kleinschreibung ist doppelt.
-      if (entryName.length > 100) throw new Error('Bitte einen Namen mit 1 bis 100 Zeichen eingeben.');
-      const key = entryName.toLocaleLowerCase('de-CH'), own = nameMode === 'rename-project' ? projectBeingEdited : null;
-      if (userProjects().some(p => p.id !== own && p.name.toLocaleLowerCase('de-CH') === key)) throw new Error('Dieses Projekt gibt es bereits.');
-    }
-    if (nameMode === 'project') {
-      nextProject = uid();
-      next.projects.push({ id: nextProject, name: entryName, rooms: [] });
-    } else if (nameMode === 'rename-project') {
-      next.projects.find(p => p.id === projectBeingEdited).name = entryName;
-      nextRoom = roomId;
-    } else if (nameMode === 'rename') {
-      roomIn(next, roomId).name = entryName;
-      nextRoom = roomId;
-    } else {
-      const room = newRoom(entryName);
-      next.projects.find(p => p.id === projectId).rooms.push(room);
-      nextRoom = room.id;
-    }
+    // Vergleichsregel wie ProjectStore.kt: gleicher Name ohne Gross-/Kleinschreibung ist doppelt.
+    if (entryName.length > 100) throw new Error('Bitte einen Namen mit 1 bis 100 Zeichen eingeben.');
+    const key = entryName.toLocaleLowerCase('de-CH'), own = nameMode === 'rename-project' ? projectBeingEdited : null;
+    if (userProjects().some(p => p.id !== own && p.name.toLocaleLowerCase('de-CH') === key)) throw new Error('Dieses Projekt gibt es bereits.');
+    let created = null;
+    if (nameMode === 'rename-project') next.projects.find(p => p.id === projectBeingEdited).name = entryName;
+    else { created = uid(); next.projects.push({ id: created, name: entryName, rooms: [] }); }
     workspace = await writeWorkspace(db, next);
-    projectId = nextProject; roomId = nextRoom;
     const parent = page === 'projects' ? 'projects' : 'dashboard';
-    page = nameMode === 'rename-project' ? 'projects' : 'gallery'; editing = false;
-    dirty = false;
+    editing = false; dirty = false;
     $('#name-dialog').close();
     // Wie Android: nach «Anlegen» sofort die Aufnahmeseite des neuen Projekts.
-    if (nameMode === 'project') { resetCapture(nextProject, { parent }); viewer = null; sheet = null; page = 'captures'; }
+    if (created) { resetCapture(created, { parent }); viewer = null; sheet = null; page = 'captures'; }
     render();
   }, '#name-error');
-};
-$('#project-select').onchange = event => {
-  if (busy || !leaveEditor()) { event.target.value = projectId; return; }
-  projectId = event.target.value;
-  roomId = currentProject()?.rooms[0]?.id;
-  selection.clear();
-  editing = false;
-  dirty = false;
-  render();
 };
 document.querySelectorAll('.close-dialog').forEach(button => button.onclick = () => {
   if (!busy) button.closest('dialog').close();
 });
 document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('cancel', event => { if (busy) event.preventDefault(); }));
-$('#open-help').onclick = () => $('#help-dialog').showModal();
 
 function openProject(id) {
   openCapture(id, { parent: 'projects' });
@@ -1024,8 +990,9 @@ function shootCapture() {
       const next = structuredClone(workspace), room = captureRoom(next, prepared);
       // Android: Entwurf nur im Projektraum; die Werte (mit F1/F4/F5) gehören dem Foto.
       if (prepared.hasValues && prepared.projectId) storeCaptureValues(room, prepared, false);
-      const capturedAt = new Date().toISOString();
-      const photo = { id: uid(), name: file.name, type: file.type || 'image/jpeg', size: file.size, data: file,
+      const now = Date.now(), capturedAt = new Date(now).toISOString();
+      // Dateiname wie Android: theta_<Zeitstempel in ms>.jpg
+      const photo = { id: uid(), name: `theta_${now}.jpg`, type: file.type || 'image/jpeg', size: file.size, data: file,
         thumbnail: await thumbnail(file), cameraPosition: { ...prepared.camera }, capturedAt };
       room.photoIds.push(photo.id);
       if (!room.primaryPhotoId) room.primaryPhotoId = photo.id;
@@ -1042,10 +1009,60 @@ function shootCapture() {
       theta = { ...theta, ...(theta.camera ? { state: 'connected', message: '' } : {}), last: { name: file.name, size: file.size, room: room.name } };
       capture.status = 'Foto aufgenommen und gespeichert ✓';
       if (cameraFields.some(key => prepared.camera[key] != null)) capture.fields = [...capture.fields.slice(0, 8), '', '', ''];
+      // Android: Original (und ggf. kameraposition.json) sofort exportieren.
+      if (directExport && !(await autoExportCapture(photo.id, file))) capture.status += ' Export fehlgeschlagen.';
+      diagnose(`Foto aufgenommen: ${photo.name} · ${room.name}`);
     } catch (error) {
       capture.status = 'Foto aufgenommen, Download fehlgeschlagen\n' + storageError(error);
+      diagnose('Aufnahme-Fehler: ' + capture.status);
+    } finally {
+      releasePhoto(file.thetaToken);
     }
   }).then(render);
+}
+
+// ---------- Direkter Export in den Dokumente-Ordner (nur in der iPad-Hülle) ----------
+
+function toBase64(bytes) {
+  let text = '';
+  for (let index = 0; index < bytes.length; index += 0x8000) text += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  return btoa(text);
+}
+
+// Grosse Dateien in Stücken von höchstens 512 KB übertragen (erstes Stück ersetzt, weitere hängen an).
+async function writeBlob(path, blob) {
+  const chunk = 512 * 1024;
+  if (!blob.size) { await directExport.write(path, '', false); return; }
+  for (let offset = 0; offset < blob.size; offset += chunk) {
+    const bytes = new Uint8Array(await blob.slice(offset, offset + chunk).arrayBuffer());
+    await directExport.write(path, toBase64(bytes), offset > 0);
+  }
+}
+
+const writeJson = (path, value) => directExport.write(path, toBase64(jsonBytes(value)), false);
+
+async function rememberExports(keys) {
+  if (!keys.length) return;
+  const next = structuredClone(workspace);
+  next.exportHistory = [...new Set([...next.exportHistory, ...keys])];
+  workspace = await writeWorkspace(db, next);
+}
+
+// Android nach der Aufnahme: exportVisibleOriginal + ggf. exportCameraPosition.
+async function autoExportCapture(photoId, file) {
+  const place = exportPlace(workspace, photoId);
+  if (!place) return false;
+  let ok = true;
+  try {
+    if (file.thetaToken) await directExport.photo(file.thetaToken, place.original);
+    else await writeBlob(place.original, file);
+    await rememberExports([exportKey(photoId, place.original)]);
+  } catch (error) { console.error(error); ok = false; }
+  if (hasCameraValues(place.measurement)) {
+    try { await writeJson(place.camera, cameraJson(place.photoName, place.roomName, place.measurement)); }
+    catch (error) { console.error(error); ok = false; }
+  }
+  return ok;
 }
 
 // Fotos der Seite: mit Projekt alle Fotos des Projekts, bei einem bisherigen Raum dessen Fotos,
@@ -1114,6 +1131,13 @@ function bindCapture(entries, token) {
   main.querySelector('[data-capture-gallery]').onclick = () => {
     const project = captureProject();
     openGallery(project ? 'captures' : capture.parent, project?.id ?? null);
+  };
+  // Android: exportParent = ohne Projekt die Herkunft der Aufnahmeseite, mit Projekt die Aufnahmeseite.
+  main.querySelector('[data-capture-export]').onclick = () => {
+    if (busy) return;
+    exportParent = captureProject() ? 'captures' : capture.parent;
+    exportStatus = '';
+    viewer = null; sheet = null; page = 'export'; render(); window.scrollTo(0, 0);
   };
   if (saveButton) saveButton.onclick = saveCaptureValues;
   main.querySelector('[data-capture-check]').onclick = checkCaptureCamera;
@@ -1194,20 +1218,27 @@ async function thumbnail(file) {
   finally { bitmap?.close(); }
 }
 
+// iPad-Zusatz: Fotos aus «Dateien»/«Fotos» importieren. Ziel ist der Raum «Ohne Raumname» des Projekts,
+// aus dem die Galerie geöffnet wurde, sonst «Bisherige Räume» › «Ohne Raumname».
+let importProjectId = null;
+function importPhotos(scopeProjectId) {
+  if (busy) return;
+  importProjectId = scopeProjectId;
+  $('#photo-input').click();
+}
+
 $('#photo-input').onchange = event => {
-  const files = [...event.target.files], targetId = roomId;
+  const files = [...event.target.files];
   if (!files.length) return;
-  if (dirty) { notify('Bitte zuerst die Änderungen im Raum speichern.', true); event.target.value=''; return; }
   run(async () => {
-    await storePhotos(files, targetId);
-    page = 'gallery'; render();
-    notify('Bilder auf diesem Gerät gespeichert.');
+    await storePhotos(files, importProjectId);
+    photoStatus = files.length === 1 ? '1 Foto importiert.' : `${files.length} Fotos importiert.`;
+    render();
   }).finally(() => { event.target.value = ''; });
 };
 
-// Raum «Ohne Raumname» (Android-Name) im gewählten Projekt, sonst unter «Bisherige Räume»; nur in der übergebenen Kopie angelegt.
-function unassignedRoom(next) {
-  const project = next.projects.find(p => p.id === projectId && p.id !== trashId) ?? systemProject(next, detachedId);
+function unassignedRoom(next, scopeProjectId) {
+  const project = next.projects.find(p => p.id === scopeProjectId && isUserProject(p)) ?? systemProject(next, detachedId);
   let room = project.rooms.find(r => r.name === 'Ohne Raumname');
   if (!room) {
     room = newRoom('Ohne Raumname');
@@ -1216,10 +1247,9 @@ function unassignedRoom(next) {
   return room;
 }
 
-async function storePhotos(files, targetId, orUnassigned = false) {
+async function storePhotos(files, scopeProjectId) {
   const photos = [], next = structuredClone(workspace);
-  const target = roomIn(next, targetId) ?? (orUnassigned ? unassignedRoom(next) : undefined);
-  if (!target) throw new Error('Bitte zuerst Projekt und Raum wählen.');
+  const target = unassignedRoom(next, scopeProjectId);
   for (const file of files) {
     if (!file.size || (!file.type.startsWith('image/') && !/\.(jpe?g|png|heic|heif|webp|tiff?|avif)$/i.test(file.name))) {
       throw new Error(`«${file.name}» ist keine unterstützte Bilddatei.`);
@@ -1238,33 +1268,23 @@ async function storePhotos(files, targetId, orUnassigned = false) {
   return target.id;
 }
 
+// Android THETA-Status: «THETA prüfen» mit Statuszeile im Android-Wortlaut.
 function thetaCheck() {
+  if (busy) return;
+  thetaStatus = 'Prüfe THETA …';
+  const line = $('#main [data-theta-status]');
+  if (line) { line.textContent = thetaStatus; line.hidden = false; }
   run(async () => {
-    $('#theta-progress').textContent = 'Kamera wird abgefragt …';
-    try { theta = { state: 'connected', camera: await cameraStatus(), last: theta.last }; }
-    catch (error) { theta = { state: 'failed', message: error.message, last: theta.last }; }
-    render();
-  });
-}
-
-function thetaCapture(latest) {
-  const targetId = roomId;
-  run(async () => {
-    const progress = text => { if ($('#theta-progress')) $('#theta-progress').textContent = text; };
-    $('#theta-error').textContent = '';
     try {
-      const file = await (latest ? latestPhoto(progress) : takePicture(progress));
-      progress('Foto wird auf diesem Gerät gespeichert …');
-      const storedId = await storePhotos([file], targetId, true);
-      if (storedId !== targetId) {
-        roomId = storedId;
-        projectId = workspace.projects.find(p => p.rooms.some(r => r.id === storedId))?.id;
-      }
-      theta = { ...theta, ...(theta.camera ? { state: 'connected', message: '' } : {}), last: { name: file.name, size: file.size, room: currentRoom().name } };
-      render();
-      notify(`${file.name} in «${currentRoom().name}» gespeichert.`);
-    } catch (error) { progress(''); throw error; }
-  }, '#theta-error');
+      theta = { state: 'connected', camera: await cameraStatus(), last: theta.last };
+      thetaStatus = 'THETA verbunden ✓';
+    } catch (error) {
+      theta = { state: 'failed', message: error.message, last: theta.last };
+      const http = /HTTP (\d+)/.exec(String(error?.message || ''));
+      thetaStatus = http ? `THETA antwortet mit Fehler ${http[1]}` : 'THETA nicht erreichbar\n' + error.message;
+    }
+    diagnose('THETA prüfen: ' + thetaStatus);
+  }).then(render);
 }
 
 function download(blob, filename, target) {
@@ -1277,6 +1297,31 @@ function download(blob, filename, target) {
   return link;
 }
 
+// Android «Neue Bilder + aktuelle Messdaten exportieren» (exportAllExistingData): direkt in den Dokumente-Ordner.
+function exportDirect() {
+  if (busy) return;
+  exportStatus = 'Neue Bilder werden exportiert, Messdaten aktualisiert …';
+  const line = $('#main [data-export-status]');
+  if (line) { line.textContent = exportStatus; line.hidden = false; }
+  run(async () => {
+    let exported = 0, skipped = 0, failed = 0;
+    const pending = [], known = new Set(workspace.exportHistory);
+    const plan = planExport(workspace, photoEntries({}).concat(photoEntries({ trash: true })).map(entry => entry.id));
+    for (const { photoId, path } of plan.originals) {
+      const key = exportKey(photoId, path);
+      if (known.has(key)) { skipped++; continue; }
+      try { await writeBlob(path, (await getPhoto(db, photoId)).data); exported++; pending.push(key); }
+      catch (error) { console.error(error); failed++; }
+    }
+    for (const [path, value] of plan.files) {
+      try { await writeJson(path, value); } catch (error) { console.error(error); failed++; }
+    }
+    try { await rememberExports(pending); } catch (error) { console.error(error); failed++; }
+    exportStatus = `Export abgeschlossen: ${exported} Bilder neu · ${skipped} bereits exportiert · ${failed} Fehler`;
+    diagnose(exportStatus);
+  }).then(render);
+}
+
 // Exportverlauf je Foto und Zielpfad (Android PhotoExportHistory: neuer Pfad = neuer Export).
 const exportKey = (photoId, path) => JSON.stringify(['android-export', photoId, path]);
 const jsonBytes = value => new TextEncoder().encode(JSON.stringify(value, null, 2));
@@ -1284,6 +1329,7 @@ const jsonBytes = value => new TextEncoder().encode(JSON.stringify(value, null, 
 // Ohne native Brücke: dieselben Ordner und Dateien wie Android, gesammelt in einer ZIP-Datei.
 async function exportIncremental() {
   if (dirty) { notify('Bitte zuerst die Änderungen speichern.',true); return; }
+  if (directExport) { exportDirect(); return; }
   run(async()=>{
     const entries=[], pending=[], known=new Set(workspace.exportHistory);
     let skipped=0;
@@ -1312,7 +1358,7 @@ async function exportIncremental() {
   });
 }
 
-$('#open-backup').onclick = async () => {
+async function openBackup() {
   if (!db || busy) return;
   $('#backup-error').textContent = '';
   const rooms = workspace.projects.flatMap(p => p.rooms);
@@ -1322,7 +1368,7 @@ $('#open-backup').onclick = async () => {
   $('#backup-download').replaceChildren();
   $('#backup-dialog').showModal();
   await storageInfo();
-};
+}
 
 $('#export-backup').onclick = () => {
   if (dirty) { $('#backup-error').textContent = 'Bitte zuerst die Änderungen im Raum speichern.'; return; }
@@ -1395,57 +1441,74 @@ $('#persist-storage').onclick = async () => {
   } catch (error) { report(error, '#backup-error'); }
 };
 
+// Offline-Status klein unter «Einstellungen / Diagnose» (iPad-Zusatz).
+function setOffline(text) {
+  offlineStatus = text;
+  const line = $('#main [data-offline-status]');
+  if (line) line.textContent = text;
+}
+
 async function prepareOffline() {
   if (location.protocol === 'ausmass:') {
     // In der iPad-App sind alle Dateien fest eingebaut; dort gibt es keinen Service Worker.
-    $('#offline-status').textContent = 'Offline bereit';
-    $('#offline-status').className = 'status ready';
+    setOffline('Offline bereit');
     return;
   }
   if (!('serviceWorker' in navigator)) {
-    $('#offline-status').textContent = 'Offline hier nicht verfügbar';
-    $('#offline-status').className = 'status failed';
+    setOffline('Offline hier nicht verfügbar');
     return;
   }
   try {
     const registration = await navigator.serviceWorker.register('./sw.js');
     function updateReady() {
-      if (registration.waiting && navigator.serviceWorker.controller) { waitingWorker = registration.waiting; $('#update-app').hidden = false; }
+      if (registration.waiting && navigator.serviceWorker.controller) { waitingWorker = registration.waiting; if (page === 'settings' && !busy) render(); }
     }
     registration.addEventListener('updatefound', () => {
       registration.installing?.addEventListener('statechange', updateReady);
     });
     updateReady();
     await navigator.serviceWorker.ready;
-    const showStatus = () => {
-      $('#offline-status').textContent = navigator.onLine ? 'Offline bereit' : 'Offline aktiv';
-      $('#offline-status').className = 'status ready';
-    };
+    const showStatus = () => setOffline(navigator.onLine ? 'Offline bereit' : 'Offline aktiv');
     showStatus();
     addEventListener('online', showStatus); addEventListener('offline', showStatus);
   } catch (error) {
-    $('#offline-status').textContent = 'Offline-Vorbereitung fehlgeschlagen';
-    $('#offline-status').className = 'status failed';
+    setOffline('Offline-Vorbereitung fehlgeschlagen');
     console.error(error);
   }
 }
-$('#update-app').onclick = () => {
+function updateApp() {
   if (busy || !leaveEditor() || !waitingWorker) return;
   navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
   waitingWorker.postMessage('SKIP_WAITING');
-};
+}
 addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 
+// Diagnoseprotokoll wie Android (Ausmass_Diagnose_V<Version>_<Zeit>.txt), nur in der iPad-Hülle.
+let diagnosePath = null, diagnoseQueue = Promise.resolve();
+function diagnose(message) {
+  if (!directExport || !diagnosePath) return;
+  const two = n => String(n).padStart(2, '0'), now = new Date();
+  const line = `[${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())}.${String(now.getMilliseconds()).padStart(3, '0')}] ${message}\n`;
+  const path = diagnosePath;
+  diagnoseQueue = diagnoseQueue.then(() => directExport.write(path, toBase64(new TextEncoder().encode(line)), true)).catch(() => {});
+}
+function startDiagnose() {
+  if (!directExport) return;
+  const two = n => String(n).padStart(2, '0'), now = new Date();
+  const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
+  diagnosePath = `Ausmass/Ausmass_Diagnose_V${VERSION.replace(' (iPad)', '-iPad')}_${stamp}.txt`;
+  diagnose('APPLICATION START V' + VERSION);
+}
+
 async function start() {
+  startDiagnose();
   try {
     db = await openDatabase();
     workspace = await loadWorkspace(db);
-    projectId = userProjects()[0]?.id;
-    roomId = currentProject()?.rooms[0]?.id;
     render();
   } catch (error) {
     db?.close(); db = null;
-    $('#add-project').disabled = true;
+    diagnose('Speicher-Fehler: ' + error.message);
     $('#main').innerHTML = '<section class="card"><h1>Speicher konnte nicht geöffnet werden</h1><p class="help-text">Bitte in einem normalen Safari-Fenster öffnen und verfügbaren Gerätespeicher prüfen. Vorhandene Daten werden nicht überschrieben.</p><p id="startup-error" class="error"></p></section>';
     $('#startup-error').textContent = error.message;
   } finally { $('#main').setAttribute('aria-busy', 'false'); }

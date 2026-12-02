@@ -151,8 +151,23 @@ async function bridgeDownload(url) {
     if (!response.ok) throw new Error('Das Foto wurde nicht vollständig übertragen.');
     const blob = await response.blob();
     if (blob.size !== size) throw new Error('Das Foto wurde nicht vollständig übertragen.');
-    return new File([blob], name || decodeURIComponent(url.pathname.split('/').pop()), { type: 'image/jpeg', lastModified: Date.now() });
-  } finally {
-    try { bridge.postMessage({ cmd: 'release', token }).catch(() => {}); } catch { /* ignorieren */ }
+    // Die Zwischendatei bleibt für den direkten Export bestehen; die App gibt sie danach mit releasePhoto() frei.
+    const file = new File([blob], name || decodeURIComponent(url.pathname.split('/').pop()), { type: 'image/jpeg', lastModified: Date.now() });
+    file.thetaToken = token;
+    return file;
+  } catch (error) {
+    releasePhoto(token);
+    throw error;
   }
 }
+
+export function releasePhoto(token) {
+  if (!bridge || !token) return;
+  try { bridge.postMessage({ cmd: 'release', token }).catch(() => {}); } catch { /* ignorieren */ }
+}
+
+// Direkter Export in den Dokumente-Ordner der App (nur in der iPad-Hülle).
+export const directExport = bridge ? {
+  photo: (token, path) => bridge.postMessage({ cmd: 'exportPhoto', token, path }),
+  write: (path, base64, append) => bridge.postMessage({ cmd: 'writeFile', path, base64, append })
+} : null;

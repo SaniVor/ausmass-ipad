@@ -17,27 +17,10 @@
   <script type="module" src="./app.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">Zum Raum</a>
+  <!-- Vollbildseiten wie Android (AppScreen.kt): keine Seitenleiste, keine Kopf- und Fusszeile. Ausmass · Version 2.6.9 (iPad) -->
   <div class="app-shell">
-    <aside class="sidebar" aria-label="Projekte und Räume">
-      <a class="brand" href="./" aria-label="Ausmass Startseite"><img src="./icon.svg" width="42" height="42" alt=""><span>Ausmass<small>BAUSTELLE & DOKUMENTATION</small></span></a>
-      <nav class="app-navigation" aria-label="App-Bereiche"><button data-page="dashboard">Dashboard</button><button data-page="projects">Projekte</button><button data-page="all-photos">Galerie</button><button data-page="measurements">Messungen</button><button data-page="theta">THETA-Status</button><button data-page="export">Export</button><button data-page="settings">Einstellungen / Diagnose</button></nav>
-      <div class="sidebar-heading"><span>DEINE PROJEKTE</span><button id="add-project" class="icon-button" title="Neues Projekt" aria-label="Neues Projekt">+</button></div>
-      <label class="sr-only" for="project-select">Aktuelles Projekt</label>
-      <select id="project-select" disabled><option>Noch kein Projekt</option></select>
-      <div class="room-heading"><h2>Räume <span id="room-count">0</span></h2><button id="add-room" class="subtle-button" disabled>+ Raum</button></div>
-      <nav id="room-list" aria-label="Räume"><p class="sidebar-empty">Hier finden deine Räume ihren Platz.</p></nav>
-      <div class="sidebar-bottom">
-        <div class="local-note"><span class="local-dot"></span><div><strong>Bleibt auf deinem Gerät</strong><p>Lokale Daten. Keine Cloud-Datenbank.</p></div></div>
-        <button id="open-backup" class="sidebar-action"><span aria-hidden="true">↗</span> Sichern & wiederherstellen</button>
-        <button id="open-help" class="sidebar-action"><span aria-hidden="true">⊕</span> Auf dem iPad installieren</button>
-        <small class="version">AUSMASS IPAD · V0.4.0</small>
-      </div>
-    </aside>
     <div class="workspace">
-      <header class="topbar"><span class="eyebrow">AUSMASS · IPAD</span><div class="status-group"><span id="offline-status" class="status" role="status">Offline wird vorbereitet …</span><button id="update-app" class="text-button" hidden>Update laden</button></div></header>
       <main id="main" tabindex="-1" aria-busy="true"><div class="loading">Deine Baustelle wird geöffnet …</div></main>
-      <footer class="workspace-footer"><span>Projekt → Raum → Aufnahmen → Messdaten → Export</span><span>EINGABE IN ZENTIMETERN</span></footer>
     </div>
   </div>
   <div id="notice" role="status" class="notice" hidden></div>

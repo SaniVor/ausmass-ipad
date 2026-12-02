@@ -29,7 +29,7 @@ function captureScreen(capture, selected, entries) {
     <p data-capture-count>${count ? `${count} gespeicherte Aufnahme${count === 1 ? '' : 'n'}` : 'Noch keine gespeicherten Aufnahmen'}</p>
     <p id="capture-status" role="status" style="white-space:pre-line">${escape(capture.status)}</p>
     <div class="dashboard-actions"><button class="primary-button" type="button" data-capture-check>THETA prüfen</button><button class="primary-button" type="button" data-capture-shoot>Foto aufnehmen</button></div>
-    <div class="dashboard-actions"><button class="secondary-button" type="button" data-capture-gallery>Galerie öffnen</button><button class="secondary-button" type="button" data-route="export">Export</button></div>
+    <div class="dashboard-actions"><button class="secondary-button" type="button" data-capture-gallery>Galerie öffnen</button><button class="secondary-button" type="button" data-capture-export>Export</button></div>
     ${count ? '' : '<p>Deine THETA-Aufnahmen erscheinen hier automatisch.</p>'}
     <div id="capture-photos">${entries.map(card).join('')}</div>`;
 }
@@ -53,7 +53,7 @@ export const galleryEmptyText = (total, trash) => total ? 'Keine passenden Aufna
 function galleryScreen(view) {
   const header = `<div class="android-title room-title-row"><h1>${view.trash ? 'Papierkorb' : 'Galerie'}</h1><button type="button" class="text-button" data-gallery-back>${view.trash ? 'Galerie' : 'Zurück'}</button></div>`;
   const tools = view.selecting ? moveControls(view.chosenCount)
-    : `<div class="editor-actions">${view.trash ? '' : `<button type="button" class="text-button" data-gallery-trash>Papierkorb</button><button type="button" class="text-button" data-gallery-select ${view.items.length ? '' : 'disabled'}>Mehrere auswählen</button>`}</div>`;
+    : `<div class="editor-actions">${view.trash ? '' : `<button type="button" class="text-button" data-gallery-trash>Papierkorb</button><button type="button" class="text-button" data-gallery-select ${view.items.length ? '' : 'disabled'}>Mehrere auswählen</button><button type="button" class="text-button" data-gallery-import>Foto / Panorama importieren</button>`}</div>`;
   return `${header}${tools}<div class="android-field"><label for="gallery-search">Raum oder Dateiname suchen</label><input id="gallery-search" maxlength="200" autocomplete="off" value="${escape(view.query)}"></div>
     <p class="help-text" data-gallery-count>${galleryCountText(view.visible, view.items.length, view.query)}</p>
     <p class="help-text" data-photo-status ${view.status ? '' : 'hidden'}>${escape(view.status)}</p>
@@ -137,52 +137,64 @@ function sheetScreen(view) {
     <p class="help-text">Hinweis: V2.5 exportiert zusätzlich messdaten.json mit den gespeicherten Eingabewerten. Bilder und Messdaten liegen gemeinsam unter Download/Ausmass/&lt;Raum&gt;/.</p></div>`;
 }
 
-export function renderAndroidScreen({ main, workspace, project, room, page, editing, photoNames, theta, capture, captureEntries = [], views = {}, callbacks }) {
+// Android SectionScreen: Titel links, Zurück-Link rechts.
+const sectionHeader = (heading, back = 'Dashboard', attribute = 'data-route="dashboard"') =>
+  `<div class="android-title room-title-row"><h1>${escape(heading)}</h1><button type="button" class="text-button" ${attribute}>${escape(back)}</button></div>`;
+
+function dashboardScreen(view) {
+  return `<div class="android-title"><h1>Ausmass</h1><p>Baustellen-Dashboard</p></div>
+    <section class="card"><h2>Übersicht</h2><p>${view.rooms} Räume</p><p>${view.photos} THETA-Aufnahmen</p><p>${view.latest ? `Letzte Aufnahme: ${escape(view.latest)}` : 'Noch keine Aufnahme vorhanden'}</p></section>
+    <button type="button" class="primary-button wide-button" data-new-capture>Neues Ausmass / Aufnahmen</button>
+    <section class="card"><h2>Baustelle</h2>${actions([['projects','Projekte'],['all-photos','Galerie'],['measurements','Messungen'],['theta','THETA-Status']])}</section>
+    <section class="card"><h2>Daten</h2>${actions([['export','Export'],['settings','Einstellungen / Diagnose']], 'stack-actions')}</section>
+    <p class="workflow-note">Workflow: Projekt → Raum → THETA-Aufnahmen → Messdaten → Export</p>
+    <p class="help-text">Automatische 3D-Berechnung wird als nächster technischer Schritt ergänzt.</p>`;
+}
+
+// Android THETA-Status; Akku/Bildgrösse als kleine Zusatzzeile, 11K-Hinweis bleibt (wichtig für die Auswertung).
+function thetaScreen(view) {
+  const camera = view.camera, size = camera?.imageSize;
+  const extra = camera ? `<p class="help-text">${escape(camera.model)}${camera.battery != null ? ` · Akku ${Math.round(camera.battery * 100)} %` : ''}${size ? ` · Bildgrösse ${size.width} × ${size.height}` : ''}</p>${size && size.width < 11008 ? '<p class="error">Achtung: Die Kamera steht nicht auf 11K (11008 × 5504). Bitte an der Kamera umstellen.</p>' : ''}` : '';
+  const shortcut = view.native ? '' : `<section class="card"><h2>Über Kurzbefehl (iPad)</h2><p>Der Kurzbefehl «${escape(shortcutName)}» löst die Kamera aus und legt das Original in «Dateien › Ausmass-Eingang» ab. Danach hierher zurückkehren und das Foto übernehmen.</p><div class="dashboard-actions"><a class="primary-button" href="${escape(shortcutURL)}">1 · Auslösen</a><button type="button" class="secondary-button" data-import>2 · Foto übernehmen</button></div><details><summary>Kurzbefehl einmalig einrichten</summary><ol><li>In «Dateien» unter «Auf meinem iPad» den Ordner <strong>Ausmass-Eingang</strong> anlegen.</li><li>App «Kurzbefehle»: neuer Kurzbefehl mit dem Namen <strong>${escape(shortcutName)}</strong>.</li><li><strong>Inhalte von URL abrufen</strong>: http://192.168.1.1/osc/commands/execute · Methode POST · Haupttext JSON · Feld <em>name</em> = camera.takePicture</li><li><strong>Warten</strong>: 10 Sekunden</li><li><strong>Inhalte von URL abrufen</strong>: http://192.168.1.1/osc/state · Methode POST · Haupttext JSON</li><li><strong>Wörterbuchwert abrufen</strong>: Schlüssel state._latestFileUrl</li><li><strong>Inhalte von URL abrufen</strong>: als URL den Wörterbuchwert einsetzen</li><li><strong>Datei sichern</strong>: Ordner Ausmass-Eingang, «Nachfragen» aus</li></ol><p class="help-text">Beim ersten Start den Zugriff auf 192.168.1.1 und das lokale Netzwerk erlauben. Kommt das vorherige Foto, die Wartezeit erhöhen.</p></details></section>`;
+  return `${sectionHeader('THETA-Status')}<p>RICOH THETA X</p>
+    ${blockedByBrowser ? '<p class="help-text">Diese Seite läuft über HTTPS. Safari auf dem iPad lässt von dort keinen Zugriff auf die Kamera zu.</p>' : ''}
+    <div class="editor-actions"><button type="button" class="primary-button" data-theta-check>THETA prüfen</button></div>
+    <p data-theta-status style="white-space:pre-line" ${view.status ? '' : 'hidden'}>${escape(view.status)}</p>${extra}${shortcut}`;
+}
+
+function exportScreen(view) {
+  const text = view.direct ? 'Neue Originalbilder und aktuelle Messdaten in «Dateien» › «Ausmass Komplett» › «Ausmass» speichern.'
+    : 'Neue Originalbilder und aktuelle Messdaten als ZIP-Datei speichern (Ordner wie Ausmass/…). Nach dem Speichern den Export bestätigen.';
+  return `${sectionHeader('Export', view.backLabel, 'data-export-back')}<p>${text}</p>
+    <div class="editor-actions"><button type="button" id="export-incremental" class="primary-button">Neue Bilder + aktuelle Messdaten exportieren</button></div>
+    <p data-export-status ${view.status ? '' : 'hidden'}>${escape(view.status)}</p><p id="export-summary" role="status"></p><div id="export-result"></div>
+    <div class="editor-actions"><button type="button" class="text-button" data-backup>Sichern & wiederherstellen</button></div>`;
+}
+
+function settingsScreen(view) {
+  return `${sectionHeader('Einstellungen / Diagnose')}<p>Ausmass · Version ${escape(view.version)}</p>
+    ${view.native ? '<p>Diagnoseprotokolle: «Dateien» › «Ausmass Komplett» › «Ausmass»</p>' : ''}
+    <p>Einzelne Originalbilder lassen sich in der Galerie oder im 360° Viewer exportieren. Den Speicherort wählst du beim Export.</p>
+    <div class="editor-actions"><button type="button" class="text-button" data-backup>Sichern & wiederherstellen</button>${view.native ? '' : '<button type="button" class="text-button" data-help>Auf dem iPad installieren</button>'}${view.update ? '<button type="button" class="text-button" data-update-app>Update laden</button>' : ''}</div>
+    <p class="help-text" data-offline-status>${escape(view.offline)}</p>`;
+}
+
+export function renderAndroidScreen({ main, workspace, page, capture, captureEntries = [], views = {}, callbacks }) {
   if (views.sheet) { main.innerHTML = sheetScreen(views.sheet); return false; }
   if (views.viewer) { main.innerHTML = viewerScreen(views.viewer); return false; }
   const projects = workspace.projects.filter(p => p.id !== trashId && p.id !== detachedId);
-  const detached = workspace.projects.find(p => p.id === detachedId);
-  const active = workspace.projects.filter(p => p.id !== trashId);
-  const trashedIds = new Set(workspace.trashedPhotoIds);
-  const rooms = active.flatMap(p => p.rooms), photoCount = rooms.reduce((n,r) => n+r.photoIds.filter(id => !trashedIds.has(id)).length,0);
-  const title = (heading, subtitle = '') => `<div class="android-title"><h1>${escape(heading)}</h1>${subtitle ? `<p>${escape(subtitle)}</p>` : ''}</div>`;
-  const noRoom = () => `${title('Ausmass – Aufnahmen')}<section class="card"><h2>${project ? 'Noch kein Raum vorhanden' : 'Noch kein Projekt vorhanden'}</h2><p>Projekt und Raum für die Aufnahmen festlegen.</p><button class="primary-button" data-create="${project ? 'room' : 'project'}">${project ? '+ Ersten Raum anlegen' : '+ Erstes Projekt anlegen'}</button></section>`;
-  if (page === 'dashboard') {
-    main.innerHTML = `${title('Ausmass', 'Baustellen-Dashboard')}<section class="card"><h2>Übersicht</h2><p>${rooms.length} Räume</p><p>${photoCount} gespeicherte Aufnahmen</p><p>${photoCount ? 'Aufnahmen in der Galerie öffnen.' : 'Noch keine Aufnahme vorhanden'}</p></section><button class="primary-button wide-button" data-new-capture>Neues Ausmass / Aufnahmen</button><section class="card"><h2>Baustelle</h2>${actions([['projects','Projekte'],['all-photos','Galerie'],['measurements','Messungen'],['theta','THETA-Status']])}</section><section class="card"><h2>Daten</h2>${actions([['export','Export'],['settings','Einstellungen / Diagnose']], 'stack-actions')}</section><p class="workflow-note">Workflow: Projekt → Raum → THETA-Aufnahmen → Messdaten → Export</p><p class="help-text">Automatische 3D-Berechnung ist noch nicht enthalten.</p>`;
-  } else if (page === 'projects') {
-    main.innerHTML = projectsScreen(views.projects);
-  } else if (page === 'captures') {
-    main.innerHTML = captureScreen(capture, projects.find(p => p.id === capture.projectId), captureEntries);
-  } else if (page === 'all-photos') {
-    main.innerHTML = galleryScreen(views.gallery);
-  } else if (page === 'gallery') {
-    if (!room) main.innerHTML = noRoom();
-    else main.innerHTML = `${title('Ausmass – Aufnahmen', project?.name)}<section class="card"><div class="room-title-row"><h2>${escape(room.name)}</h2><button class="secondary-button" data-rename>Raumname bearbeiten</button></div><p>Raum für die nächsten importierten Aufnahmen. Andere Räume links auswählen.</p><div class="dashboard-actions"><button class="primary-button" data-import>Foto / Panorama importieren</button><button class="secondary-button" data-route="theta">THETA X – Übernahme</button></div><p class="help-text">Direktes Auslösen der THETA X ist in der Web-Version nicht verfügbar.</p><button class="primary-button wide-button" data-room-sheet>Ausmassdaten / Messen</button></section><section class="card"><div class="card-heading photos-heading"><h2>Galerie <span>${views.roomItems.length}</span></h2><button class="text-button" data-route="all-photos">Alle Aufnahmen</button><button class="text-button" data-route="projects">Projekte</button></div><p class="help-text" data-photo-status ${views.photoStatus ? '' : 'hidden'}>${escape(views.photoStatus || '')}</p>${views.roomItems.length ? `<div class="gallery-grid">${galleryTiles(views.roomItems, { exportBusy: views.exportBusy })}</div>` : '<p class="gallery-empty">Noch keine Aufnahmen vorhanden.</p>'}<p class="help-text">Aufnahme antippen → 360° Viewer oder Ausmassdaten / Messen.</p></section>`;
-  } else if (page === 'measurements') {
-    main.innerHTML = measurementsScreen(views.measurements);
-  } else if (page === 'theta') {
-    const camera = theta.camera, size = camera?.imageSize;
-    const mb = bytes => (bytes / 1e6).toFixed(1) + ' MB';
-    const target = `<section class="card"><h2>Zielraum</h2>${room ? `<p><strong>${escape(room.name)}</strong> · ${escape(project?.name)} · ${room.photoIds.length} Aufnahmen</p><p class="help-text">Neue Fotos werden in diesem Raum gespeichert. Andere Räume links auswählen.</p>` : `<p>Kein Raum gewählt. Fotos werden im Raum «Ohne Raumname» gespeichert und können später verschoben werden.</p><button class="primary-button" data-route="projects">Projekt und Raum wählen</button>`}</section>`;
-    const status = theta.state === 'connected' && camera
-      ? `<div class="info-box"><strong>Verbunden: ${escape(camera.model)}</strong><p>Firmware ${escape(camera.firmware)}${camera.battery != null ? ` · Akku ${Math.round(camera.battery * 100)} %` : ''}${size ? ` · Bildgrösse ${size.width} × ${size.height}` : ''}</p>${size && size.width < 11008 ? '<p><strong>Achtung:</strong> Die Kamera steht nicht auf 11K (11008 × 5504). Bitte an der Kamera umstellen.</p>' : ''}</div>`
-      : theta.state === 'failed' ? `<div class="info-box"><strong>Keine Verbindung</strong><p>${escape(theta.message)}</p></div>`
-      : '<p>Noch nicht geprüft.</p>';
-    const direct = `<section class="card"><h2>Direkte Verbindung</h2><p>Das Gerät muss mit dem WLAN der THETA X verbunden sein (Adresse ${escape(cameraBase.replace('http://', ''))}).</p>${blockedByBrowser ? '<p class="help-text">Diese Seite läuft über HTTPS. Safari auf dem iPad lässt von dort keinen Zugriff auf die Kamera zu; die Prüfung zeigt, ob dein Browser es erlaubt.</p>' : ''}${status}<div class="dashboard-actions"><button class="secondary-button" data-theta-check>Verbindung prüfen</button><button class="primary-button" data-theta-capture>Foto aufnehmen</button></div><button class="text-button" data-theta-latest>Letztes Foto der Kamera holen</button><p id="theta-progress" role="status"></p><p id="theta-error" class="error" role="alert"></p>${theta.last ? `<p class="help-text">Zuletzt übernommen: ${escape(theta.last.name)} · ${mb(theta.last.size)} · ${escape(theta.last.room)}</p>` : ''}</section>`;
-    const shortcut = `<section class="card"><h2>Über Kurzbefehl (iPad)</h2><p>Der Kurzbefehl «${escape(shortcutName)}» löst die Kamera aus und legt das Original in «Dateien › Ausmass-Eingang» ab. Danach hierher zurückkehren und das Foto übernehmen.</p><div class="dashboard-actions"><a class="primary-button" href="${escape(shortcutURL)}">1 · Auslösen</a><button class="secondary-button" data-import ${room ? '' : 'disabled'}>2 · Foto übernehmen</button></div><details><summary>Kurzbefehl einmalig einrichten</summary><ol><li>In «Dateien» unter «Auf meinem iPad» den Ordner <strong>Ausmass-Eingang</strong> anlegen.</li><li>App «Kurzbefehle»: neuer Kurzbefehl mit dem Namen <strong>${escape(shortcutName)}</strong>.</li><li><strong>Inhalte von URL abrufen</strong>: http://192.168.1.1/osc/commands/execute · Methode POST · Haupttext JSON · Feld <em>name</em> = camera.takePicture</li><li><strong>Warten</strong>: 10 Sekunden</li><li><strong>Inhalte von URL abrufen</strong>: http://192.168.1.1/osc/state · Methode POST · Haupttext JSON</li><li><strong>Wörterbuchwert abrufen</strong>: Schlüssel state._latestFileUrl</li><li><strong>Inhalte von URL abrufen</strong>: als URL den Wörterbuchwert einsetzen</li><li><strong>Datei sichern</strong>: Ordner Ausmass-Eingang, «Nachfragen» aus</li></ol><p class="help-text">Beim ersten Start den Zugriff auf 192.168.1.1 und das lokale Netzwerk erlauben. Kommt das vorherige Foto, die Wartezeit erhöhen.</p></details></section>`;
-    main.innerHTML = `${title('THETA-Status', 'RICOH THETA X')}${target}${blockedByBrowser ? shortcut + direct : direct + shortcut}`;
-    main.querySelector('[data-theta-check]').onclick = callbacks.thetaCheck;
-    main.querySelector('[data-theta-capture]').onclick = () => callbacks.thetaCapture(false);
-    main.querySelector('[data-theta-latest]').onclick = () => callbacks.thetaCapture(true);
-  } else if (page === 'export') {
-    main.innerHTML = `${title('Export', 'Originalbilder und aktuelle Messdaten')}<section class="card"><h2>Neue Bilder + aktuelle Messdaten exportieren</h2><p>Neue Originalbilder und aktuelle messdaten.json pro Raum als ZIP erstellen. Bereits bestätigte Bildexporte werden beim nächsten Export übersprungen. Nach dem Speichern den Export ausdrücklich bestätigen.</p><button id="export-incremental" class="primary-button">Neue Bilder + aktuelle Messdaten exportieren</button><p id="export-summary" role="status"></p><div id="export-result"></div></section><section class="card"><h2>Vollständige Sicherung / Wiederherstellung</h2><p>Alle Daten mit Originalbildern und Exportverlauf sichern.</p><button class="secondary-button" data-backup>Sichern & wiederherstellen</button></section>`;
-  } else if (page === 'settings') {
-    main.innerHTML = `${title('Einstellungen / Diagnose')}<section class="card"><h2>Ausmass für iPad · V0.4.0</h2><p>Lokale Datenablage. Die Anmeldung schützt die private Bereitstellung.</p><button class="primary-button" data-help>Auf dem iPad installieren</button><button class="secondary-button" data-backup>Sichern & wiederherstellen</button></section><section class="card"><h2>Diagnose</h2><p>${navigator.onLine?'Browser meldet eine Internetverbindung.':'Browser meldet Offline-Betrieb.'}</p><p>Direkte THETA-Verbindung: nicht verfügbar.</p><p>Automatische 3D-Berechnung: nicht enthalten.</p><p>Ein Test auf einem physischen iPad bleibt erforderlich.</p></section>`;
-  }
+  if (page === 'dashboard') main.innerHTML = dashboardScreen(views.dashboard);
+  else if (page === 'projects') main.innerHTML = projectsScreen(views.projects);
+  else if (page === 'captures') main.innerHTML = captureScreen(capture, projects.find(p => p.id === capture.projectId), captureEntries);
+  else if (page === 'all-photos') main.innerHTML = galleryScreen(views.gallery);
+  else if (page === 'measurements') main.innerHTML = measurementsScreen(views.measurements);
+  else if (page === 'theta') main.innerHTML = thetaScreen(views.theta);
+  else if (page === 'export') main.innerHTML = exportScreen(views.exportPage);
+  else if (page === 'settings') main.innerHTML = settingsScreen(views.settings);
   main.querySelectorAll('[data-route]').forEach(b=>b.onclick=()=>callbacks.navigate(b.dataset.route));
   main.querySelectorAll('[data-create]').forEach(b=>b.onclick=()=>callbacks.create(b.dataset.create));
   main.querySelector('[data-new-capture]')?.addEventListener('click',callbacks.newCapture);
-  main.querySelector('[data-rename]')?.addEventListener('click',callbacks.rename);
+  main.querySelector('[data-theta-check]')?.addEventListener('click',callbacks.thetaCheck);
   main.querySelector('[data-import]')?.addEventListener('click',callbacks.importPhotos);
   main.querySelector('[data-backup]')?.addEventListener('click',callbacks.backup);
   main.querySelector('[data-help]')?.addEventListener('click',callbacks.help);
