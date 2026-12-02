@@ -69,7 +69,7 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
     const camera = theta.camera, size = camera?.imageSize;
     const mb = bytes => (bytes / 1e6).toFixed(1) + ' MB';
     const target = `<section class="card"><h2>Zielraum</h2>${room ? `<p><strong>${escape(room.name)}</strong> · ${escape(project?.name)} · ${room.photoIds.length} Aufnahmen</p><p class="help-text">Neue Fotos werden in diesem Raum gespeichert. Andere Räume links auswählen.</p>` : `<p>Kein Raum gewählt. Fotos werden im Raum «Ohne Raumname» gespeichert und können später verschoben werden.</p><button class="primary-button" data-route="projects">Projekt und Raum wählen</button>`}</section>`;
-    const status = theta.state === 'connected'
+    const status = theta.state === 'connected' && camera
       ? `<div class="info-box"><strong>Verbunden: ${escape(camera.model)}</strong><p>Firmware ${escape(camera.firmware)}${camera.battery != null ? ` · Akku ${Math.round(camera.battery * 100)} %` : ''}${size ? ` · Bildgrösse ${size.width} × ${size.height}` : ''}</p>${size && size.width < 11008 ? '<p><strong>Achtung:</strong> Die Kamera steht nicht auf 11K (11008 × 5504). Bitte an der Kamera umstellen.</p>' : ''}</div>`
       : theta.state === 'failed' ? `<div class="info-box"><strong>Keine Verbindung</strong><p>${escape(theta.message)}</p></div>`
       : '<p>Noch nicht geprüft.</p>';

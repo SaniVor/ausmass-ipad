@@ -764,7 +764,7 @@ function thetaCapture(latest) {
         roomId = storedId;
         projectId = workspace.projects.find(p => p.rooms.some(r => r.id === storedId))?.id;
       }
-      theta = { ...theta, state: 'connected', message: '', last: { name: file.name, size: file.size, room: currentRoom().name } };
+      theta = { ...theta, ...(theta.camera ? { state: 'connected', message: '' } : {}), last: { name: file.name, size: file.size, room: currentRoom().name } };
       render();
       notify(`${file.name} in «${currentRoom().name}» gespeichert.`);
     } catch (error) { progress(''); throw error; }
