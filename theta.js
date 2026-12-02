@@ -1,12 +1,15 @@
 // RICOH THETA X über die Open Spherical Camera API (nur HTTP, im WLAN der Kamera).
 // Auf localhost kann die Kamera-Adresse für Tests mit ?theta=http://localhost:PORT ersetzt werden.
-const development = ['localhost', '127.0.0.1'].includes(location.hostname);
+// In der iPad-App «Ausmass Komplett» (Adresse ausmass://localhost) stellt die native Hülle die Anfragen an die Kamera.
+const bridge = location.protocol === 'ausmass:' ? window.webkit?.messageHandlers?.theta : undefined;
+const development = !bridge && ['localhost', '127.0.0.1'].includes(location.hostname);
 const override = development && new URLSearchParams(location.search).get('theta');
 export const cameraBase = new URL(override || 'http://192.168.1.1').origin;
 export const shortcutName = 'THETA Foto';
 export const shortcutURL = 'shortcuts://run-shortcut?name=' + encodeURIComponent(shortcutName);
 // Safari blockiert von HTTPS-Seiten jede Anfrage an ein HTTP-Gerät (Mixed Content).
-export const blockedByBrowser = location.protocol === 'https:' && cameraBase.startsWith('http:');
+export const blockedByBrowser = !bridge && location.protocol === 'https:' && cameraBase.startsWith('http:');
+const unreachable = 'Die Kamera ist nicht erreichbar. WLAN der THETA prüfen und der App den Zugriff auf das lokale Netzwerk erlauben.';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -34,7 +37,26 @@ async function request(url, body, timeoutMs) {
   }
 }
 
+async function bridgeJSON(path, body) {
+  let reply;
+  try {
+    reply = await bridge.postMessage({ cmd: 'osc', method: body === undefined ? 'GET' : 'POST', path, body: body === undefined ? null : JSON.stringify(body) });
+  } catch { throw new Error(unreachable); }
+  const status = Number(reply?.status) || 0;
+  const ok = status >= 200 && status <= 299;
+  if (!ok && status !== 400) throw new Error(`Die Kamera hat mit HTTP ${status} geantwortet.`);
+  try {
+    const data = JSON.parse(String(reply?.text ?? ''));
+    if (data?.state === 'error' || !ok) throw new Error('THETA meldet: ' + (data?.error?.message || data?.error?.code || `HTTP ${status}`));
+    return data;
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('Die Antwort der Kamera ist nicht lesbar.');
+    throw error;
+  }
+}
+
 async function json(path, body, timeoutMs = 10000) {
+  if (bridge) return bridgeJSON(path, body);
   const { response, done } = await request(cameraBase + path, body, timeoutMs);
   try {
     const data = await response.json();
@@ -95,6 +117,7 @@ export async function latestPhoto(progress = () => {}) {
 async function downloadPhoto(address, progress) {
   const url = photoURL(address);
   progress('Original wird von der Kamera geladen …');
+  if (bridge) return bridgeDownload(url);
   const { response, done } = await request(url.href, undefined, 180000);
   try {
     const total = Number(response.headers.get('content-length')) || 0;
@@ -114,4 +137,22 @@ async function downloadPhoto(address, progress) {
     const name = decodeURIComponent(url.pathname.split('/').pop());
     return new File(chunks, name, { type: 'image/jpeg', lastModified: Date.now() });
   } finally { done(); }
+}
+
+// Die native Hülle lädt das Original in eine temporäre Datei und liefert es unter /__theta/photo/<token> aus.
+async function bridgeDownload(url) {
+  let reply;
+  try { reply = await bridge.postMessage({ cmd: 'download', url: url.href }); }
+  catch (error) { throw new Error(error?.message || unreachable); }
+  const { token, size, name } = reply || {};
+  if (typeof token !== 'string' || !token) throw new Error('Das Foto wurde nicht vollständig übertragen.');
+  try {
+    const response = await fetch('/__theta/photo/' + encodeURIComponent(token), { cache: 'no-store' });
+    if (!response.ok) throw new Error('Das Foto wurde nicht vollständig übertragen.');
+    const blob = await response.blob();
+    if (blob.size !== size) throw new Error('Das Foto wurde nicht vollständig übertragen.');
+    return new File([blob], name || decodeURIComponent(url.pathname.split('/').pop()), { type: 'image/jpeg', lastModified: Date.now() });
+  } finally {
+    try { bridge.postMessage({ cmd: 'release', token }).catch(() => {}); } catch { /* ignorieren */ }
+  }
 }

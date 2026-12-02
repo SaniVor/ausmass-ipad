@@ -618,6 +618,12 @@ $('#persist-storage').onclick = async () => {
 };
 
 async function prepareOffline() {
+  if (location.protocol === 'ausmass:') {
+    // In der iPad-App sind alle Dateien fest eingebaut; dort gibt es keinen Service Worker.
+    $('#offline-status').textContent = 'Offline bereit';
+    $('#offline-status').className = 'status ready';
+    return;
+  }
   if (!('serviceWorker' in navigator)) {
     $('#offline-status').textContent = 'Offline hier nicht verfügbar';
     $('#offline-status').className = 'status failed';
