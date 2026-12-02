@@ -3,7 +3,7 @@ import { openDatabase, loadWorkspace, writeWorkspace, getPhoto } from './db.js';
 import { makeZip, readZip } from './zip.js';
 import { createPhotoViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, movePhotos } from './organisation.js';
-import { renderAndroidScreen } from './android-screens.js';
+import { renderAndroidScreen, CAPTURE_LABELS } from './android-screens.js';
 import { cameraStatus, takePicture, latestPhoto } from './theta.js';
 
 const $ = selector => document.querySelector(selector);
@@ -20,7 +20,13 @@ const selection = new Set();
 const userProjects = () => workspace.projects.filter(isUserProject);
 const cameraFields = ['f1Mm','f4Mm','f5Mm'];
 const dimensionFields = ['widthMm','depthMm','heightMm',...cameraFields];
-const inCapture = [...dimensionFields, 'underlayMm', 'referenceLengthMm'];
+// Aufnahmeseite wie Android v2.6.9: Zustand überlebt render(), damit Eingaben, Status und Sitzungsfotos bleiben.
+const CAPTURE_KEYS = ['widthMm','depthMm','heightMm','underlayMm','coldWater','warmWater','referenceLengthMm','referenceDescription',...cameraFields];
+const CAPTURE_TEXT = new Set(['coldWater','warmWater','referenceDescription']);
+const CAPTURE_READY = 'Bereit für neue THETA-Aufnahme';
+const blankCaptureFields = () => Array(CAPTURE_KEYS.length).fill('');
+let capture = { projectId: null, roomName: '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
+const sessionPhotoIds = [], captureCardStatus = new Map(), captureEditing = new Map();
 const mayBeZero = key => key === 'f4Mm' || key === 'f5Mm' || key === 'underlayMm';
 const photoNames = new Map();
 let photoURLs = [], backupURL, noticeTimer, waitingWorker, loadingPhotos = 0;
@@ -112,8 +118,10 @@ function render() {
   renderNavigation();
   photoURLs.forEach(URL.revokeObjectURL); photoURLs=[];
   const token=++loadingPhotos, room=currentRoom();
-  const hasPhotos=renderAndroidScreen({main:$('#main'),workspace,project:currentProject(),room,page,editing,photoNames,theta,callbacks:{
+  const entries = page === 'captures' ? captureEntries() : [];
+  const hasPhotos=renderAndroidScreen({main:$('#main'),workspace,project:currentProject(),room,page,editing,photoNames,theta,capture,captureEntries:entries,callbacks:{
     navigate,
+    newCapture: () => openCapture(null),
     thetaCheck,
     thetaCapture,
     create:openName,
@@ -121,7 +129,6 @@ function render() {
     renameProject: id => { projectBeingEdited = id; openName('rename-project'); },
     deleteProject,
     moveRoom: id => openMove({ roomId: id }),
-    prepareCapture,
     createRoom:id=>{projectId=id;roomId=currentProject()?.rooms[0]?.id;openName('room');},
     select:(project,selectedRoom)=>{if(!leaveEditor())return;projectId=project;roomId=selectedRoom;page='gallery';selection.clear();dirty=false;editing=false;render();},
     rename:()=>openName('rename'),
@@ -144,6 +151,7 @@ function render() {
       workspace=await writeWorkspace(db,next);dirty=false;editing=false;render();window.scrollTo(0,0);notify('Masse und Notizen gespeichert.');
     },'#measurement-error')
   }});
+  if (page === 'captures') bindCapture(entries, token);
   if (hasPhotos) {
     const galleryRooms = page === 'trash' ? (workspace.projects.find(p => p.id === trashId)?.rooms ?? [])
       : page === 'all-photos' ? workspace.projects.filter(p => p.id !== trashId).flatMap(p => p.rooms)
@@ -216,9 +224,12 @@ function openName(mode) {
   const renamingProject = mode === 'rename-project';
   const renaming = renamingProject || mode === 'rename';
   $('#name-title').textContent = mode === 'project' ? 'Neues Projekt' : renamingProject ? 'Projekt bearbeiten' : renaming ? 'Raumname bearbeiten' : 'Neuer Raum';
-  $('#name-label').textContent = mode === 'project' || renamingProject ? 'Projektname' : 'Raumname';
+  // Projekt wie Android: «Firma und Strasse», höchstens 100 Zeichen, ohne Platzhalter.
+  const projectName = mode === 'project' || renamingProject;
+  $('#name-label').textContent = projectName ? 'Firma und Strasse' : 'Raumname';
   $('#name-form button[type="submit"]').textContent = renaming ? 'Speichern' : 'Anlegen';
-  $('#entry-name').placeholder = mode === 'project' ? 'z. B. Umbau Seestrasse' : 'z. B. Bad 1. Obergeschoss';
+  $('#entry-name').placeholder = projectName ? '' : 'z. B. Bad 1. Obergeschoss';
+  $('#entry-name').maxLength = projectName ? 100 : 200;
   $('#entry-name').value = renamingProject ? userProjects().find(p => p.id === projectBeingEdited).name : renaming ? currentRoom().name : '';
   $('#name-error').textContent = '';
   $('#name-dialog').showModal();
@@ -232,6 +243,12 @@ $('#name-form').onsubmit = event => {
   run(async () => {
     const next = structuredClone(workspace), entryName = name($('#entry-name').value);
     let nextProject = projectId, nextRoom;
+    if (nameMode === 'project' || nameMode === 'rename-project') {
+      // Vergleichsregel wie ProjectStore.kt: gleicher Name ohne Gross-/Kleinschreibung ist doppelt.
+      if (entryName.length > 100) throw new Error('Bitte einen Namen mit 1 bis 100 Zeichen eingeben.');
+      const key = entryName.toLocaleLowerCase('de-CH'), own = nameMode === 'rename-project' ? projectBeingEdited : null;
+      if (userProjects().some(p => p.id !== own && p.name.toLocaleLowerCase('de-CH') === key)) throw new Error('Dieses Projekt gibt es bereits.');
+    }
     if (nameMode === 'project') {
       nextProject = uid();
       next.projects.push({ id: nextProject, name: entryName, rooms: [] });
@@ -248,9 +265,11 @@ $('#name-form').onsubmit = event => {
     }
     workspace = await writeWorkspace(db, next);
     projectId = nextProject; roomId = nextRoom;
-    page = nameMode === 'project' || nameMode === 'rename-project' ? 'projects' : 'gallery'; editing = false;
+    page = nameMode === 'rename-project' ? 'projects' : 'gallery'; editing = false;
     dirty = false;
     $('#name-dialog').close();
+    // Wie Android: nach «Anlegen» sofort die Aufnahmeseite des neuen Projekts.
+    if (nameMode === 'project') { resetCapture(nextProject); page = 'captures'; }
     render();
   }, '#name-error');
 };
@@ -270,43 +289,294 @@ document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('c
 $('#open-help').onclick = () => $('#help-dialog').showModal();
 
 function openProject(id) {
-  if (busy || !leaveEditor()) return;
-  projectId = id;
-  roomId = undefined;
-  dirty = false;
-  editing = false;
-  selection.clear();
-  page = 'captures';
-  render();
+  openCapture(id);
 }
 
-function prepareCapture(form) {
+// ---------- Aufnahmeseite wie Android v2.6.9 (MainActivity.kt, CaptureMeasurements.kt) ----------
+
+function resetCapture(id) {
+  capture = { projectId: id, roomName: '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
+  captureCardStatus.clear(); captureEditing.clear();
+  if (id) { projectId = id; roomId = undefined; }
+}
+
+function openCapture(id) {
+  if (busy || !leaveEditor()) return;
+  resetCapture(id);
+  dirty = false; editing = false; selection.clear();
+  page = 'captures';
+  render();
+  window.scrollTo(0, 0);
+}
+
+const captureProject = () => userProjects().find(p => p.id === capture.projectId);
+const sameName = (a, b) => String(a).trim().toLocaleLowerCase('de-CH') === String(b).trim().toLocaleLowerCase('de-CH');
+
+// Werte eines bestehenden Projektraums ins Formular (Android fieldsForRoom); sonst leere Felder.
+function fieldsForRoom(project, roomName) {
+  const room = project?.rooms.find(r => sameName(r.name, roomName));
+  return room ? CAPTURE_KEYS.map(key => CAPTURE_TEXT.has(key) ? String(room[key] ?? '') : asCentimetres(room[key])) : blankCaptureFields();
+}
+
+// Wie parseOptionalMeasurementMm in Android: cm mit höchstens einer Nachkommastelle, intern mm.
+function captureMm(text, label, zeroAllowed = false) {
+  const normalized = String(text).trim().replace(/,/g, '.');
+  if (!normalized) return null;
+  const value = /^[0-9]+(\.[0-9])?$/.test(normalized) ? Math.round(Number(normalized) * 10) : null;
+  if (value === null || !Number.isSafeInteger(value) || value > 2147483647 || !(value > 0 || (zeroAllowed && value === 0))) {
+    throw new Error(`Ungültige Eingabe bei ${label}. Bitte höchstens eine Nachkommastelle eingeben.`);
+  }
+  return value;
+}
+
+function setCaptureStatus(text) {
+  capture.status = text;
+  if ($('#capture-status')) $('#capture-status').textContent = text;
+}
+
+function prepareCaptureData() {
+  const project = captureProject(), roomName = capture.roomName.trim(), fields = capture.fields;
+  if (project && !roomName) { setCaptureStatus('Bitte den Raumnamen eingeben.'); return null; }
+  try {
+    const mm = (index, zero = false) => captureMm(fields[index], CAPTURE_LABELS[index], zero);
+    const values = { widthMm: mm(0), depthMm: mm(1), heightMm: mm(2), underlayMm: mm(3, true),
+      coldWater: fields[4].trim(), warmWater: fields[5].trim(), referenceLengthMm: mm(6), referenceDescription: fields[7].trim() };
+    const camera = { f1Mm: captureMm(fields[8], 'F1'), f4Mm: captureMm(fields[9], 'F4', true), f5Mm: captureMm(fields[10], 'F5', true) };
+    return { projectId: project?.id ?? null, roomName, values, camera, hasValues: fields.some(value => value.trim()) };
+  } catch (error) {
+    setCaptureStatus(error.message || 'Raum oder Messwerte konnten nicht gespeichert werden.');
+    return null;
+  }
+}
+
+// Raum in der Arbeitskopie suchen oder anlegen: im Projekt nach Name, ohne Projekt unter «Bisherige Räume».
+function captureRoom(next, prepared) {
+  if (prepared.projectId) {
+    const project = next.projects.find(p => p.id === prepared.projectId);
+    if (!project) throw new Error('Das Projekt wurde nicht gefunden.');
+    let room = project.rooms.find(r => sameName(r.name, prepared.roomName));
+    if (!room) { room = newRoom(prepared.roomName); project.rooms.push(room); }
+    return room;
+  }
+  const roomName = prepared.roomName || 'Ohne Raumname', legacy = systemProject(next, detachedId);
+  let room = legacy.rooms.find(r => r.name === roomName);
+  if (!room) { room = newRoom(roomName); legacy.rooms.push(room); }
+  return room;
+}
+
+// F1/F4/F5 im Raum sind der Entwurf für die nächste Aufnahme (Android: Projektraum-Entwurf).
+function storeCaptureValues(room, prepared, keepCamera) {
+  Object.assign(room, prepared.values);
+  for (const key of cameraFields) room[key] = keepCamera ? prepared.camera[key] : null;
+  room.measurementSaved = true;
+  room.updatedAt = new Date().toISOString();
+}
+
+const storageError = error => error?.name === 'QuotaExceededError'
+  ? 'Nicht genügend Gerätespeicher. Bitte eine Sicherung erstellen und Speicher freigeben.'
+  : error?.message || 'Raum oder Messwerte konnten nicht gespeichert werden.';
+
+function captureError(error, phase) {
+  const message = String(error?.message || '');
+  if (phase === 'download') return 'Foto aufgenommen, Download fehlgeschlagen';
+  if (message.includes('keine gültige Foto-Adresse')) return 'Foto aufgenommen, aber Bild-URL fehlt';
+  if (message.includes('keine Auftragsnummer')) return 'Kein Aufnahme-Auftrag von THETA erhalten';
+  if (message.includes('verarbeitet die Aufnahme noch')) return 'Aufnahme dauert zu lange';
+  if (message.startsWith('THETA meldet: ')) return 'Aufnahmefehler: ' + message.slice('THETA meldet: '.length);
+  const http = /HTTP (\d+)/.exec(message);
+  if (http) return `Aufnahmefehler HTTP ${http[1]}`;
+  if (message.includes('nicht bestätigt')) return 'Aufnahmefehler';
+  return 'THETA nicht erreichbar\n' + message;
+}
+
+function captureBusy(text) {
+  setCaptureStatus(text);
+  const shoot = $('[data-capture-shoot]');
+  if (shoot) shoot.textContent = 'Bitte warten...';
+}
+
+function checkCaptureCamera() {
+  if (busy) return;
+  captureBusy('Prüfe THETA …');
   run(async () => {
-    const next = structuredClone(workspace);
-    const project = next.projects.find(p => p.id === projectId);
-    const roomName = name(form.get('room'));
-    let room = project.rooms.find(r => r.name.toLocaleLowerCase('de-CH') === roomName.toLocaleLowerCase('de-CH'));
-    if (!room) {
-      room = newRoom(roomName);
-      project.rooms.push(room);
+    try {
+      theta = { state: 'connected', camera: await cameraStatus(), last: theta.last };
+      capture.status = 'THETA verbunden ✓';
+    } catch (error) {
+      theta = { state: 'failed', message: error.message, last: theta.last };
+      const http = /HTTP (\d+)/.exec(String(error?.message || ''));
+      capture.status = http ? `THETA antwortet mit Fehler ${http[1]}` : 'THETA nicht erreichbar\n' + error.message;
     }
-    for (const key of inCapture) {
-      const value = centimetres(form.get(key), mayBeZero(key));
-      if (value !== null) {
-        room[key] = value;
-        room.measurementSaved = true;
+  }).then(render);
+}
+
+function saveCaptureValues() {
+  if (busy) return;
+  const prepared = prepareCaptureData();
+  if (!prepared) return;
+  run(async () => {
+    try {
+      const next = structuredClone(workspace), room = captureRoom(next, prepared);
+      storeCaptureValues(room, prepared, true);
+      workspace = await writeWorkspace(db, next);
+      capture.status = 'Messwerte im Projektraum gespeichert.';
+    } catch (error) { capture.status = storageError(error); }
+  }).then(render);
+}
+
+function shootCapture() {
+  if (busy) return;
+  const prepared = prepareCaptureData();
+  if (!prepared) return;
+  captureBusy('Foto wird aufgenommen …');
+  run(async () => {
+    let phase = 'camera', file;
+    try { file = await takePicture(text => { if (String(text).startsWith('Original wird')) phase = 'download'; }); }
+    catch (error) { capture.status = captureError(error, phase); return; }
+    try {
+      // Raum, Raumwerte und Foto in einem Schreibvorgang: bei Fehlern entsteht kein leerer Raum.
+      const next = structuredClone(workspace), room = captureRoom(next, prepared);
+      if (prepared.hasValues) storeCaptureValues(room, prepared, false);
+      const photo = { id: uid(), name: file.name, type: file.type || 'image/jpeg', size: file.size, data: file,
+        thumbnail: await thumbnail(file), cameraPosition: { ...prepared.camera }, capturedAt: new Date().toISOString() };
+      room.photoIds.push(photo.id);
+      if (!room.primaryPhotoId) room.primaryPhotoId = photo.id;
+      room.updatedAt = new Date().toISOString();
+      workspace = await writeWorkspace(db, next, [photo]);
+      sessionPhotoIds.unshift(photo.id);
+      if (prepared.projectId) { projectId = prepared.projectId; roomId = room.id; }
+      // Status «verbunden» nur mit Kameradaten, sonst fehlt der Seite 'theta' das Modell.
+      theta = { ...theta, ...(theta.camera ? { state: 'connected', message: '' } : {}), last: { name: file.name, size: file.size, room: room.name } };
+      capture.status = 'Foto aufgenommen und gespeichert ✓';
+      if (cameraFields.some(key => prepared.camera[key] != null)) capture.fields = [...capture.fields.slice(0, 8), '', '', ''];
+    } catch (error) {
+      capture.status = 'Foto aufgenommen, Download fehlgeschlagen\n' + storageError(error);
+    }
+  }).then(render);
+}
+
+// Fotos der Seite: mit Projekt alle Fotos des Projekts, ohne Projekt nur die Aufnahmen dieser Sitzung.
+function captureEntries() {
+  const rooms = new Map();
+  for (const project of workspace.projects) if (project.id !== trashId) for (const room of project.rooms) for (const id of room.photoIds) rooms.set(id, room);
+  const project = captureProject();
+  let ids;
+  if (project) {
+    const own = project.rooms.flatMap(room => room.photoIds), inProject = new Set(own);
+    const recent = sessionPhotoIds.filter(id => inProject.has(id)), seen = new Set(recent);
+    ids = [...recent, ...own.filter(id => !seen.has(id)).reverse()];
+  } else ids = sessionPhotoIds.filter(id => rooms.has(id));
+  return ids.map(id => ({ id, roomId: rooms.get(id).id, roomName: rooms.get(id).name,
+    editing: captureEditing.has(id) ? captureEditing.get(id) : null, status: captureCardStatus.get(id) || '' }));
+}
+
+const androidDate = value => {
+  const d = new Date(value), two = n => String(n).padStart(2, '0');
+  return Number.isFinite(d.getTime()) ? `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} · ${two(d.getHours())}:${two(d.getMinutes())}` : '';
+};
+
+// Raumname des Fotos ändern (Android saveRoomName): Projektraum umbenennen, ohne Projekt leer = «Ohne Raumname».
+function renameCaptureRoom(photoId, value) {
+  if (busy) return;
+  run(async () => {
+    let saved = false;
+    try {
+      const next = structuredClone(workspace);
+      const project = next.projects.find(p => p.id !== trashId && p.rooms.some(r => r.photoIds.includes(photoId)));
+      const room = project?.rooms.find(r => r.photoIds.includes(photoId));
+      let roomName = String(value).trim();
+      if (project?.id === detachedId && !roomName) roomName = 'Ohne Raumname';
+      const taken = project && project.id !== detachedId && project.rooms.some(r => r.id !== room.id && sameName(r.name, roomName));
+      if (room && roomName && roomName.length <= 200 && !taken) {
+        room.name = roomName;
+        workspace = await writeWorkspace(db, next);
+        saved = true;
       }
+    } catch (error) { console.error(error); }
+    captureCardStatus.set(photoId, saved ? 'Gespeichert ✓' : 'Speichern fehlgeschlagen');
+    if (saved) captureEditing.delete(photoId); else captureEditing.set(photoId, String(value));
+  }).then(render);
+}
+
+function bindCapture(entries, token) {
+  const main = $('#main');
+  const saveButton = main.querySelector('[data-capture-save]');
+  const updateSave = () => { if (saveButton) saveButton.disabled = busy || !capture.fields.some(value => value.trim()); };
+  const fieldInputs = [...main.querySelectorAll('[data-capture-field]')];
+  // Nur gezielt Werte setzen, nie neu zeichnen: Fokus und Bildschirmtastatur bleiben erhalten.
+  const roomInput = main.querySelector('#capture-room');
+  roomInput.addEventListener('input', () => {
+    const value = roomInput.value;
+    if (!sameName(value, capture.roomName)) {
+      capture.fields = fieldsForRoom(captureProject(), value);
+      for (const input of fieldInputs) input.value = capture.fields[Number(input.dataset.captureField)];
+      updateSave();
     }
-    for (const key of ['coldWater', 'warmWater', 'referenceDescription']) {
-      const value = String(form.get(key) ?? '').trim();
-      if (value) { room[key] = value; room.measurementSaved = true; }
-    }
-    room.updatedAt = new Date().toISOString();
-    workspace = await writeWorkspace(db, next);
-    roomId = room.id;
-    page = 'gallery';
-    render();
-  }, '#capture-error');
+    capture.roomName = value;
+  });
+  for (const input of fieldInputs) input.addEventListener('input', () => {
+    capture.fields[Number(input.dataset.captureField)] = input.value;
+    updateSave();
+  });
+  const more = main.querySelector('[data-capture-more]');
+  more.onclick = () => {
+    capture.more = !capture.more;
+    main.querySelector('#capture-more').hidden = !capture.more;
+    more.textContent = capture.more ? 'Weitere Messwerte ausblenden' : 'Weitere Messwerte';
+    more.setAttribute('aria-expanded', String(capture.more));
+  };
+  main.querySelector('[data-capture-back]').onclick = () => navigate(captureProject() ? 'projects' : 'dashboard');
+  if (saveButton) saveButton.onclick = saveCaptureValues;
+  main.querySelector('[data-capture-check]').onclick = checkCaptureCamera;
+  main.querySelector('[data-capture-shoot]').onclick = shootCapture;
+  for (const entry of entries) {
+    const card = main.querySelector(`[data-capture-photo="${entry.id}"]`);
+    const show = editingNow => {
+      card.querySelector('[data-capture-name-row]').hidden = editingNow;
+      card.querySelector('[data-capture-hint]').hidden = editingNow;
+      card.querySelector('[data-capture-editor]').hidden = !editingNow;
+      captureCardStatus.delete(entry.id);
+      card.querySelector('[data-capture-card-status]').hidden = true;
+    };
+    const startEdit = () => {
+      if (busy) return;
+      card.querySelector('[data-capture-edit]').value = entry.roomName;
+      show(true);
+    };
+    card.querySelector('[data-capture-rename]').onclick = startEdit;
+    const label = card.querySelector('[data-capture-name]');
+    let pressTimer = 0;
+    const stopPress = () => { clearTimeout(pressTimer); pressTimer = 0; };
+    label.addEventListener('pointerdown', () => { stopPress(); pressTimer = setTimeout(() => { pressTimer = 0; startEdit(); }, 500); });
+    for (const type of ['pointerup', 'pointerleave', 'pointercancel']) label.addEventListener(type, stopPress);
+    label.addEventListener('contextmenu', event => event.preventDefault());
+    card.querySelector('[data-capture-edit-cancel]').onclick = () => { captureEditing.delete(entry.id); show(false); };
+    card.querySelector('[data-capture-edit-save]').onclick = () => renameCaptureRoom(entry.id, card.querySelector('[data-capture-edit]').value);
+  }
+  fillCaptureCards(entries, token);
+}
+
+async function fillCaptureCards(entries, token) {
+  for (const entry of entries) {
+    try {
+      const photo = await getPhoto(db, entry.id);
+      if (token !== loadingPhotos) return;
+      const card = document.querySelector(`[data-capture-photo="${entry.id}"]`);
+      if (!card) continue;
+      const url = URL.createObjectURL(photo.thumbnail || photo.data);
+      photoURLs.push(url);
+      const img = card.querySelector('img');
+      img.onerror = () => { img.replaceWith(Object.assign(document.createElement('div'), { className: 'photo-preview photo-placeholder', textContent: 'Original ohne Vorschau' })); };
+      img.src = url;
+      card.querySelector('[data-capture-date]').textContent = photo.capturedAt ? androidDate(photo.capturedAt) : '';
+      card.querySelector('[data-capture-open]').onclick = () => {
+        if (busy) return;
+        selectedPhoto = photo; viewerRoomId = entry.roomId;
+        $('#viewer-manage').hidden = false; $('#viewer-measurements').hidden = false;
+        photoViewer.open(photo);
+      };
+    } catch (error) { if (token === loadingPhotos) report(error); }
+  }
 }
 
 function deleteProject(id) {
@@ -440,12 +710,12 @@ $('#photo-input').onchange = event => {
   }).finally(() => { event.target.value = ''; });
 };
 
-// Raum «Ohne Raum» im gewählten Projekt, sonst unter «Bisherige Räume»; nur in der übergebenen Kopie angelegt.
+// Raum «Ohne Raumname» (Android-Name) im gewählten Projekt, sonst unter «Bisherige Räume»; nur in der übergebenen Kopie angelegt.
 function unassignedRoom(next) {
   const project = next.projects.find(p => p.id === projectId && p.id !== trashId) ?? systemProject(next, detachedId);
-  let room = project.rooms.find(r => r.name === 'Ohne Raum');
+  let room = project.rooms.find(r => r.name === 'Ohne Raumname');
   if (!room) {
-    room = newRoom('Ohne Raum');
+    room = newRoom('Ohne Raumname');
     project.rooms.push(room);
   }
   return room;
@@ -462,7 +732,7 @@ async function storePhotos(files, targetId, orUnassigned = false) {
     notify(`Bild wird gespeichert: ${file.name}`);
     const photo = { id: uid(), name: file.name, type: file.type || 'application/octet-stream',
       size: file.size, data: file, thumbnail: await thumbnail(file),
-      cameraPosition: Object.fromEntries(cameraFields.map(key => [key, target[key]])) };
+      cameraPosition: Object.fromEntries(cameraFields.map(key => [key, target[key]])), capturedAt: new Date().toISOString() };
     target.photoIds.push(photo.id);
     photos.push(photo);
   }

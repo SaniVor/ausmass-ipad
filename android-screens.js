@@ -3,8 +3,39 @@ import { detachedId, trashId } from './organisation.js';
 import { cameraBase, shortcutName, shortcutURL, blockedByBrowser } from './theta.js';
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 const actions = (items, cls = 'dashboard-actions') => `<div class="${cls}">${items.map(([page, label]) => `<button class="primary-button" data-route="${page}">${label}</button>`).join('')}</div>`;
+// Beschriftungen der Aufnahmeseite wie Android v2.6.9 (CaptureMeasurements.kt): 0–7 Raumwerte, 8–10 Kameraposition.
+export const CAPTURE_LABELS = ['RB (cm)', 'RT (cm)', 'RH (cm)', 'UB (cm)', 'KW – Kaltwasser', 'WW – Warmwasser',
+  'Referenzlänge (cm)', 'Referenzbeschreibung', 'F1 (cm)', 'F4 (cm)', 'F5 (cm)'];
 
-export function renderAndroidScreen({ main, workspace, project, room, page, editing, photoNames, theta, callbacks }) {
+function captureScreen(capture, selected, entries) {
+  const numeric = index => index <= 3 || index === 6 || index >= 8;
+  const input = index => `<div class="android-field"><label for="capture-field-${index}">${escape(CAPTURE_LABELS[index])}</label><input id="capture-field-${index}" data-capture-field="${index}" ${numeric(index) ? 'inputmode="decimal"' : ''} maxlength="${index >= 8 ? 20 : 200}" autocomplete="off" value="${escape(capture.fields[index])}"></div>`;
+  // Drei Felder immer in einer Zeile, auch im Hochformat (wie Android).
+  const row = indexes => `<div class="android-dimensions" style="grid-template-columns:repeat(3,minmax(0,1fr))">${indexes.map(input).join('')}</div>`;
+  const count = entries.length;
+  const card = entry => `<article class="card" data-capture-photo="${entry.id}">
+    <button class="photo-open" data-capture-open aria-label="THETA-Aufnahme öffnen"><img class="photo-preview" alt="" style="height:190px"></button>
+    <div data-capture-name-row style="display:flex;align-items:center;gap:8px;margin-top:10px" ${entry.editing != null ? 'hidden' : ''}><strong data-capture-name style="font-size:18px;font-weight:500;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;overflow-wrap:anywhere">${escape(entry.roomName)}</strong><button class="text-button" type="button" data-capture-rename aria-label="Raumname bearbeiten">✏</button></div>
+    <p class="help-text" data-capture-hint style="margin:0" ${entry.editing != null ? 'hidden' : ''}>Zum Bearbeiten Namen lange drücken</p>
+    <div data-capture-editor ${entry.editing != null ? '' : 'hidden'}><div class="android-field"><label for="capture-edit-${entry.id}">Raumname bearbeiten</label><input id="capture-edit-${entry.id}" data-capture-edit maxlength="200" autocomplete="off" value="${escape(entry.editing ?? entry.roomName)}"></div><div class="editor-actions"><button class="primary-button" type="button" data-capture-edit-save>Speichern</button><button class="secondary-button" type="button" data-capture-edit-cancel>Abbrechen</button></div></div>
+    <p data-capture-card-status ${entry.status ? '' : 'hidden'}>${escape(entry.status)}</p>
+    <p data-capture-date style="margin:8px 0 0"></p></article>`;
+  return `<div class="android-title room-title-row"><h1>${escape(selected?.name || 'Aufnahmen')}</h1><button class="text-button" type="button" data-capture-back>${selected ? 'Projekte' : 'Dashboard'}</button></div>
+    ${selected ? '' : '<button class="text-button" type="button" data-route="projects">Projekt oder Raum wählen</button>'}
+    <div class="android-field"><label for="capture-room">Raumname für nächste Aufnahme</label><input id="capture-room" maxlength="200" autocomplete="off" value="${escape(capture.roomName)}"></div>
+    ${row([0, 1, 2])}
+    <button class="text-button" type="button" data-capture-more aria-expanded="${capture.more}" aria-controls="capture-more">${capture.more ? 'Weitere Messwerte ausblenden' : 'Weitere Messwerte'}</button>
+    <div id="capture-more" ${capture.more ? '' : 'hidden'}>${[3, 4, 5, 6, 7].map(input).join('')}${row([8, 9, 10])}<p class="help-text" style="margin:0">F1: Rohboden bis Mitte der Kameralinse.</p><p class="help-text" style="margin:0">F4 und F5: Seitliche Masse von der Rückwand.</p></div>
+    ${selected ? `<div class="editor-actions"><button class="secondary-button" type="button" data-capture-save ${capture.fields.some(value => value.trim()) ? '' : 'disabled'}>Messwerte speichern</button></div>` : ''}
+    <p data-capture-count>${count ? `${count} gespeicherte Aufnahme${count === 1 ? '' : 'n'}` : 'Noch keine gespeicherten Aufnahmen'}</p>
+    <p id="capture-status" role="status" style="white-space:pre-line">${escape(capture.status)}</p>
+    <div class="dashboard-actions"><button class="primary-button" type="button" data-capture-check>THETA prüfen</button><button class="primary-button" type="button" data-capture-shoot>Foto aufnehmen</button></div>
+    <div class="dashboard-actions"><button class="secondary-button" type="button" data-route="all-photos">Galerie öffnen</button><button class="secondary-button" type="button" data-route="export">Export</button></div>
+    ${count ? '' : '<p>Deine THETA-Aufnahmen erscheinen hier automatisch.</p>'}
+    <div id="capture-photos">${entries.map(card).join('')}</div>`;
+}
+
+export function renderAndroidScreen({ main, workspace, project, room, page, editing, photoNames, theta, capture, captureEntries = [], callbacks }) {
   const projects = workspace.projects.filter(p => p.id !== trashId && p.id !== detachedId);
   const detached = workspace.projects.find(p => p.id === detachedId);
   const active = workspace.projects.filter(p => p.id !== trashId);
@@ -12,15 +43,11 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
   const title = (heading, subtitle = '') => `<div class="android-title"><h1>${escape(heading)}</h1>${subtitle ? `<p>${escape(subtitle)}</p>` : ''}</div>`;
   const noRoom = () => `${title('Ausmass – Aufnahmen')}<section class="card"><h2>${project ? 'Noch kein Raum vorhanden' : 'Noch kein Projekt vorhanden'}</h2><p>Projekt und Raum für die Aufnahmen festlegen.</p><button class="primary-button" data-create="${project ? 'room' : 'project'}">${project ? '+ Ersten Raum anlegen' : '+ Erstes Projekt anlegen'}</button></section>`;
   if (page === 'dashboard') {
-    main.innerHTML = `${title('Ausmass', 'Baustellen-Dashboard')}<section class="card"><h2>Übersicht</h2><p>${rooms.length} Räume</p><p>${photoCount} gespeicherte Aufnahmen</p><p>${photoCount ? 'Aufnahmen in der Galerie öffnen.' : 'Noch keine Aufnahme vorhanden'}</p></section><button class="primary-button wide-button" data-route="captures">Neues Ausmass / Aufnahmen</button><section class="card"><h2>Baustelle</h2>${actions([['projects','Projekte'],['all-photos','Galerie'],['measurements','Messungen'],['theta','THETA-Status']])}</section><section class="card"><h2>Daten</h2>${actions([['export','Export'],['settings','Einstellungen / Diagnose']], 'stack-actions')}</section><p class="workflow-note">Workflow: Projekt → Raum → THETA-Aufnahmen → Messdaten → Export</p><p class="help-text">Automatische 3D-Berechnung ist noch nicht enthalten.</p>`;
+    main.innerHTML = `${title('Ausmass', 'Baustellen-Dashboard')}<section class="card"><h2>Übersicht</h2><p>${rooms.length} Räume</p><p>${photoCount} gespeicherte Aufnahmen</p><p>${photoCount ? 'Aufnahmen in der Galerie öffnen.' : 'Noch keine Aufnahme vorhanden'}</p></section><button class="primary-button wide-button" data-new-capture>Neues Ausmass / Aufnahmen</button><section class="card"><h2>Baustelle</h2>${actions([['projects','Projekte'],['all-photos','Galerie'],['measurements','Messungen'],['theta','THETA-Status']])}</section><section class="card"><h2>Daten</h2>${actions([['export','Export'],['settings','Einstellungen / Diagnose']], 'stack-actions')}</section><p class="workflow-note">Workflow: Projekt → Raum → THETA-Aufnahmen → Messdaten → Export</p><p class="help-text">Automatische 3D-Berechnung ist noch nicht enthalten.</p>`;
   } else if (page === 'projects') {
     main.innerHTML = `${title('Projekte', 'Projekt und Raum auswählen')}<button class="primary-button" data-create="project">Neues Projekt</button>${projects.map(p=>`<section class="card"><div class="room-title-row"><button class="primary-button" data-open-project="${p.id}">${escape(p.name)}</button><details><summary>Menü</summary><div class="stack-actions"><button class="text-button" data-rename-project="${p.id}">Projekt bearbeiten</button><button class="text-button" data-open-project="${p.id}">Fotos hinzufügen</button><button class="text-button" data-delete-project="${p.id}">Projekt löschen</button></div></details></div><div class="stack-actions">${p.rooms.map(r=>`<button class="room-choice secondary-button" data-project="${p.id}" data-room="${r.id}">${escape(r.name)} · ${r.photoIds.length} Aufnahmen</button>`).join('')}</div><button class="primary-button" data-project="${p.id}" data-new-room>Raum anlegen</button></section>`).join('')}${projects.length ? '' : '<p>Noch kein Projekt vorhanden.</p>'}${detached?.rooms.length ? `<section class="card"><h2>Bisherige Räume</h2><div class="stack-actions">${detached.rooms.map(r=>`<div><button class="secondary-button" data-project="${detachedId}" data-room="${r.id}">${escape(r.name)}</button> <button class="text-button" data-move-room="${r.id}">In Projekt verschieben</button></div>`).join('')}</div></section>`:''}`;
   } else if (page === 'captures') {
-    const selected = projects.find(p => p.id === project?.id);
-    const input = (key, label) => `<div class="android-field"><label for="capture-${key}">${label}</label><input id="capture-${key}" name="${key}" inputmode="decimal"></div>`;
-    main.innerHTML = `${title(selected?.name || 'Aufnahmen')}<button class="text-button" data-route="projects">Projekte</button><section class="card">${selected ? `<form id="capture-form"><label for="capture-name">Raumname für nächste Aufnahme</label><input id="capture-name" name="room" maxlength="200" required><div class="android-dimensions">${input('widthMm','RB (cm)')}${input('depthMm','RT (cm)')}${input('heightMm','RH (cm)')}</div><details><summary>Weitere Messwerte</summary><div class="android-dimensions">${input('f1Mm','F1 (cm)')}${input('f4Mm','F4 (cm)')}${input('f5Mm','F5 (cm)')}</div><p class="help-text">F1: Rohboden bis Mitte Kameralinse. F4 und F5: Seitliche Masse von der Rückwand.</p>${input('underlayMm','UB (cm)')}${input('referenceLengthMm','Referenzlänge (cm)')}<label for="capture-kw">KW – Kaltwasser</label><input id="capture-kw" name="coldWater"><label for="capture-ww">WW – Warmwasser</label><input id="capture-ww" name="warmWater"><label for="capture-ref">Referenzbeschreibung</label><input id="capture-ref" name="referenceDescription"></details><p id="capture-error" class="error" role="alert"></p><button class="primary-button" type="submit">Weiter zu den Aufnahmen</button></form>` : '<button class="primary-button" data-route="projects">Projekt wählen</button>'}</section>`;
-    const form = main.querySelector('#capture-form');
-    if (form) form.onsubmit = event => { event.preventDefault(); callbacks.prepareCapture(new FormData(form)); };
+    main.innerHTML = captureScreen(capture, projects.find(p => p.id === capture.projectId), captureEntries);
   } else if (page === 'all-photos' || page === 'trash') {
     const deleted = page === 'trash';
     main.innerHTML = `${title(deleted ? 'Papierkorb' : 'Galerie')}<section class="card"><div class="editor-actions"><button class="text-button" data-route="${deleted ? 'all-photos' : 'trash'}">${deleted ? 'Zur Galerie' : 'Papierkorb'}</button></div><div id="photos" class="photo-grid"></div></section>`;
@@ -41,7 +68,7 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
   } else if (page === 'theta') {
     const camera = theta.camera, size = camera?.imageSize;
     const mb = bytes => (bytes / 1e6).toFixed(1) + ' MB';
-    const target = `<section class="card"><h2>Zielraum</h2>${room ? `<p><strong>${escape(room.name)}</strong> · ${escape(project?.name)} · ${room.photoIds.length} Aufnahmen</p><p class="help-text">Neue Fotos werden in diesem Raum gespeichert. Andere Räume links auswählen.</p>` : `<p>Kein Raum gewählt. Fotos werden im Raum «Ohne Raum» gespeichert und können später verschoben werden.</p><button class="primary-button" data-route="projects">Projekt und Raum wählen</button>`}</section>`;
+    const target = `<section class="card"><h2>Zielraum</h2>${room ? `<p><strong>${escape(room.name)}</strong> · ${escape(project?.name)} · ${room.photoIds.length} Aufnahmen</p><p class="help-text">Neue Fotos werden in diesem Raum gespeichert. Andere Räume links auswählen.</p>` : `<p>Kein Raum gewählt. Fotos werden im Raum «Ohne Raumname» gespeichert und können später verschoben werden.</p><button class="primary-button" data-route="projects">Projekt und Raum wählen</button>`}</section>`;
     const status = theta.state === 'connected'
       ? `<div class="info-box"><strong>Verbunden: ${escape(camera.model)}</strong><p>Firmware ${escape(camera.firmware)}${camera.battery != null ? ` · Akku ${Math.round(camera.battery * 100)} %` : ''}${size ? ` · Bildgrösse ${size.width} × ${size.height}` : ''}</p>${size && size.width < 11008 ? '<p><strong>Achtung:</strong> Die Kamera steht nicht auf 11K (11008 × 5504). Bitte an der Kamera umstellen.</p>' : ''}</div>`
       : theta.state === 'failed' ? `<div class="info-box"><strong>Keine Verbindung</strong><p>${escape(theta.message)}</p></div>`
@@ -66,6 +93,7 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
   main.querySelectorAll('[data-delete-project]').forEach(b=>b.onclick=()=>callbacks.deleteProject(b.dataset.deleteProject));
   main.querySelectorAll('[data-move-room]').forEach(b=>b.onclick=()=>callbacks.moveRoom(b.dataset.moveRoom));
   main.querySelectorAll('[data-new-room]').forEach(b=>b.onclick=()=>callbacks.createRoom(b.dataset.project));
+  main.querySelector('[data-new-capture]')?.addEventListener('click',callbacks.newCapture);
   main.querySelector('[data-rename]')?.addEventListener('click',callbacks.rename);
   main.querySelector('[data-import]')?.addEventListener('click',callbacks.importPhotos);
   main.querySelector('[data-edit]')?.addEventListener('click',callbacks.edit);
