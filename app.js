@@ -440,8 +440,20 @@ $('#photo-input').onchange = event => {
   }).finally(() => { event.target.value = ''; });
 };
 
-async function storePhotos(files, targetId) {
-  const photos = [], next = structuredClone(workspace), target = roomIn(next, targetId);
+// Raum «Ohne Raum» im gewählten Projekt, sonst unter «Bisherige Räume»; nur in der übergebenen Kopie angelegt.
+function unassignedRoom(next) {
+  const project = next.projects.find(p => p.id === projectId && p.id !== trashId) ?? systemProject(next, detachedId);
+  let room = project.rooms.find(r => r.name === 'Ohne Raum');
+  if (!room) {
+    room = newRoom('Ohne Raum');
+    project.rooms.push(room);
+  }
+  return room;
+}
+
+async function storePhotos(files, targetId, orUnassigned = false) {
+  const photos = [], next = structuredClone(workspace);
+  const target = roomIn(next, targetId) ?? (orUnassigned ? unassignedRoom(next) : undefined);
   if (!target) throw new Error('Bitte zuerst Projekt und Raum wählen.');
   for (const file of files) {
     if (!file.size || (!file.type.startsWith('image/') && !/\.(jpe?g|png|heic|heif|webp|tiff?|avif)$/i.test(file.name))) {
@@ -457,6 +469,7 @@ async function storePhotos(files, targetId) {
   target.updatedAt = new Date().toISOString();
   if (!target.primaryPhotoId) target.primaryPhotoId = target.photoIds[0];
   workspace = await writeWorkspace(db, next, photos);
+  return target.id;
 }
 
 function thetaCheck() {
@@ -471,13 +484,16 @@ function thetaCheck() {
 function thetaCapture(latest) {
   const targetId = roomId;
   run(async () => {
-    if (!currentRoom()) throw new Error('Bitte zuerst Projekt und Raum wählen.');
     const progress = text => { if ($('#theta-progress')) $('#theta-progress').textContent = text; };
     $('#theta-error').textContent = '';
     try {
       const file = await (latest ? latestPhoto(progress) : takePicture(progress));
       progress('Foto wird auf diesem Gerät gespeichert …');
-      await storePhotos([file], targetId);
+      const storedId = await storePhotos([file], targetId, true);
+      if (storedId !== targetId) {
+        roomId = storedId;
+        projectId = workspace.projects.find(p => p.rooms.some(r => r.id === storedId))?.id;
+      }
       theta = { ...theta, state: 'connected', message: '', last: { name: file.name, size: file.size, room: currentRoom().name } };
       render();
       notify(`${file.name} in «${currentRoom().name}» gespeichert.`);
