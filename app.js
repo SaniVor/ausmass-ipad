@@ -1,5 +1,5 @@
 import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
-  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS } from './core.js';
+  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace, getPhoto } from './db.js';
 import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
@@ -833,9 +833,11 @@ function openProject(id) {
 
 // ---------- Aufnahmeseite wie Android v2.6.9 (MainActivity.kt, CaptureMeasurements.kt) ----------
 
-// Android openCapture(project, room, legacyName): Formular leer, Raumname ggf. vom bisherigen Raum.
+// Aufnahmeseite öffnen: Felder mit dem Formularstand der letzten Aufnahme in diesem Projekt
+// (bzw. ohne Projekt) vorbelegen – Wunsch des Nutzers statt Android-Leerformular.
 function resetCapture(id, { legacyName = null, parent = 'dashboard' } = {}) {
-  capture = { projectId: id, legacyName, parent, roomName: legacyName ?? '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
+  const draft = captureDraft(id);
+  capture = { projectId: id, legacyName, parent, roomName: legacyName ?? draft.roomName, fields: draft.fields, more: false, status: CAPTURE_READY };
   captureCardStatus.clear(); captureEditing.clear();
   if (id) { projectId = id; roomId = undefined; }
 }
@@ -850,22 +852,16 @@ function openCapture(id, options = {}) {
 }
 
 const captureProject = () => userProjects().find(p => p.id === capture.projectId);
+const draftKey = id => id ?? NEUTRAL_DRAFT;
 
-// Android fieldsForRoom: Entwurf des Projektraums oder – wenn jünger – die zuletzt an einem Foto des Raums
-// gespeicherten Messdaten; die Kameraposition kommt immer aus dem Entwurf. Ohne Projekt: leere Felder.
-function fieldsForRoom(project, roomName) {
-  const room = project?.rooms.find(r => sameName(r.name, roomName));
-  if (!room) return blankCaptureFields();
-  const draftTime = Date.parse(room.draftUpdatedAt ?? '') || 0;
-  let values = room, best = 0;
-  for (const id of room.photoIds) {
-    const m = workspace.photoMeasurements[id], time = Date.parse(m?.updatedAt ?? '') || 0;
-    if (m && time > best) { best = time; if (time > draftTime) values = m; }
-  }
-  return CAPTURE_KEYS.map(key => {
-    const source = cameraFields.includes(key) ? room : values;
-    return CAPTURE_TEXT.has(key) ? String(source[key] ?? '') : asCentimetres(source[key]);
-  });
+// Gespeicherter Formularstand; ältere Daten ohne Stand: Werte und Raumname des jüngsten Fotos mit Messdaten.
+function captureDraft(id) {
+  const saved = workspace.captureDrafts?.[draftKey(id)];
+  if (saved) return { roomName: saved.roomName, fields: [...saved.fields] };
+  const newest = photoEntries({ projectId: id ?? detachedId }).find(entry => workspace.photoMeasurements[entry.id]);
+  if (!newest) return { roomName: '', fields: blankCaptureFields() };
+  const m = workspace.photoMeasurements[newest.id];
+  return { roomName: newest.room.name, fields: CAPTURE_KEYS.map(key => CAPTURE_TEXT.has(key) ? String(m[key] ?? '') : asCentimetres(m[key])) };
 }
 
 // Wie parseOptionalMeasurementMm in Android: cm mit höchstens einer Nachkommastelle, intern mm.
@@ -914,12 +910,6 @@ function captureRoom(next, prepared) {
   return room;
 }
 
-// Entwurf des Projektraums für die nächste Aufnahme (Android saveProjectRoom); F1/F4/F5 gehören dem Foto.
-function storeCaptureValues(room, prepared) {
-  Object.assign(room, prepared.values);
-  for (const key of cameraFields) room[key] = null;
-  room.draftUpdatedAt = room.updatedAt = new Date().toISOString();
-}
 
 const storageError = error => error?.name === 'QuotaExceededError'
   ? 'Nicht genügend Gerätespeicher. Bitte eine Sicherung erstellen und Speicher freigeben.'
@@ -972,8 +962,8 @@ function shootCapture() {
     try {
       // Raum, Raumwerte und Foto in einem Schreibvorgang: bei Fehlern entsteht kein leerer Raum.
       const next = structuredClone(workspace), room = captureRoom(next, prepared);
-      // Android: Entwurf nur im Projektraum; die Werte (mit F1/F4/F5) gehören dem Foto.
-      if (prepared.hasValues && prepared.projectId) storeCaptureValues(room, prepared);
+      // Formularstand dieser Aufnahme als Vorbelegung fürs nächste Öffnen (je Projekt bzw. ohne Projekt).
+      next.captureDrafts[draftKey(prepared.projectId)] = { roomName: capture.roomName, fields: [...capture.fields] };
       const now = Date.now(), capturedAt = new Date(now).toISOString();
       // Dateiname wie Android: theta_<Zeitstempel in ms>.jpg
       const photo = { id: uid(), name: `theta_${now}.jpg`, type: file.type || 'image/jpeg', size: file.size, data: file,
@@ -992,7 +982,6 @@ function shootCapture() {
       // Status «verbunden» nur mit Kameradaten, sonst fehlt der Seite 'theta' das Modell.
       theta = { ...theta, ...(theta.camera ? { state: 'connected', message: '' } : {}), last: { name: file.name, size: file.size, room: room.name } };
       capture.status = 'Foto aufgenommen und gespeichert ✓';
-      if (cameraFields.some(key => prepared.camera[key] != null)) capture.fields = [...capture.fields.slice(0, 8), '', '', ''];
       // Android: Original (und ggf. kameraposition.json) sofort exportieren.
       if (directExport && !(await autoExportCapture(photo.id, file))) capture.status += ' Export fehlgeschlagen.';
       diagnose(`Foto aufgenommen: ${photo.name} · ${room.name}`);
@@ -1096,16 +1085,10 @@ function renameCaptureRoom(photoId, value) {
 function bindCapture(entries, token) {
   const main = $('#main');
   const fieldInputs = [...main.querySelectorAll('[data-capture-field]')];
-  // Nur gezielt Werte setzen, nie neu zeichnen: Fokus und Bildschirmtastatur bleiben erhalten.
+  // Eingaben nur im Zustand ablegen, nie neu zeichnen. Der Raumname ist nur das Ziel der nächsten Aufnahme
+  // und ändert keine anderen Felder (Wunsch des Nutzers, abweichend von Android).
   const roomInput = main.querySelector('#capture-room');
-  roomInput.addEventListener('input', () => {
-    const value = roomInput.value;
-    if (!sameName(value, capture.roomName)) {
-      capture.fields = fieldsForRoom(captureProject(), value);
-      for (const input of fieldInputs) input.value = capture.fields[Number(input.dataset.captureField)];
-    }
-    capture.roomName = value;
-  });
+  roomInput.addEventListener('input', () => { capture.roomName = roomInput.value; });
   for (const input of fieldInputs) input.addEventListener('input', () => {
     capture.fields[Number(input.dataset.captureField)] = input.value;
   });

@@ -1,5 +1,5 @@
 export const SCHEMA = 3;
-export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {} });
+export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {} });
 export const uid = () => crypto.randomUUID();
 
 export function dimension(value) {
@@ -118,8 +118,17 @@ export function validateWorkspace(input) {
     if (!photoIds.has(photoId) || !value || typeof value !== 'object') continue;
     result.photoMeasurements[photoId] = cleanMeasurement(value, photoIds, photoId);
   }
+  // Formularstand der letzten Aufnahme je Projekt bzw. ohne Projekt (Wunsch des Nutzers, nicht Android).
+  const drafts = input.captureDrafts && typeof input.captureDrafts === 'object' ? input.captureDrafts : {};
+  const projectIds = new Set(result.projects.map(project => project.id));
+  result.captureDrafts = {};
+  for (const [key, value] of Object.entries(drafts)) {
+    if ((key !== NEUTRAL_DRAFT && !projectIds.has(key)) || !Array.isArray(value?.fields) || value.fields.length !== 11) continue;
+    result.captureDrafts[key] = { roomName: shortText(value.roomName, 200), fields: value.fields.map(field => shortText(field, 200)) };
+  }
   return result;
 }
+export const NEUTRAL_DRAFT = 'ohne-projekt';
 
 const anyMm = value => Number.isInteger(value) && value >= 0 && value <= 2147483647 ? value : null;
 const shortText = (value, limit = 100000) => typeof value === 'string' ? value.slice(0, limit) : '';

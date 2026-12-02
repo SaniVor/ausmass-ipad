@@ -7,7 +7,8 @@ export const CAPTURE_LABELS = ['RB (cm)', 'RT (cm)', 'RH (cm)', 'UB (cm)', 'KW �
   'Referenzlänge (cm)', 'Referenzbeschreibung', 'F1 (cm)', 'F4 (cm)', 'F5 (cm)'];
 
 function captureScreen(capture, selected, entries) {
-  const numeric = index => index <= 3 || index === 6 || index >= 8;
+  // Zahlenblock für alle Masse und – auf Wunsch des Nutzers – auch für KW/WW (bleiben Text).
+  const numeric = index => index !== 7;
   const input = index => `<div class="android-field"><label for="capture-field-${index}">${escape(CAPTURE_LABELS[index])}</label><input id="capture-field-${index}" data-capture-field="${index}" ${numeric(index) ? 'inputmode="decimal"' : ''} maxlength="${index >= 8 ? 20 : 200}" autocomplete="off" value="${escape(capture.fields[index])}"></div>`;
   // Drei Felder immer in einer Zeile, auch im Hochformat (wie Android).
   const row = indexes => `<div class="android-dimensions" style="grid-template-columns:repeat(3,minmax(0,1fr))">${indexes.map(input).join('')}</div>`;
@@ -113,7 +114,8 @@ function sheetScreen(view) {
       <section class="card saved-values">${rows.map(([label, value]) => `<div><small>${escape(label)}</small><p>${escape(value?.trim() ? value : 'Nicht angegeben')}</p></div>`).join('')}</section>
       <button type="button" class="primary-button wide-button" data-sheet-edit>Bearbeiten</button>${status}</div>`;
   }
-  const input = ([key, label, numeric]) => `<div class="android-field"><label for="sheet-${key}">${escape(label)}</label><input id="sheet-${key}" data-sheet-field="${key}" ${numeric ? 'inputmode="decimal"' : ''} maxlength="${numeric ? 20 : 200}" autocomplete="off" value="${escape(view.form[key])}"></div>`;
+  const keypad = key => key === 'coldWater' || key === 'warmWater';
+  const input = ([key, label, numeric]) => `<div class="android-field"><label for="sheet-${key}">${escape(label)}</label><input id="sheet-${key}" data-sheet-field="${key}" ${numeric || keypad(key) ? 'inputmode="decimal"' : ''} maxlength="${numeric ? 20 : 200}" autocomplete="off" value="${escape(view.form[key])}"></div>`;
   const field = key => input(SHEET_FIELDS.find(entry => entry[0] === key));
   const series = view.candidates.length
     ? `<h3 class="sheet-subtitle">Aufnahme 2 auswählen:</h3><div class="stack-actions">${view.candidates.map(item => `<button type="button" class="primary-button" data-sheet-secondary="${item.id}">${item.chosen ? '✓ ' : ''}${escape(item.name)}</button>`).join('')}</div>`
