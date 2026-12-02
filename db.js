@@ -1,4 +1,4 @@
-import { emptyWorkspace, validateWorkspace } from './core.js';
+import { SCHEMA, emptyWorkspace, validateWorkspace, validateCameraPosition, migratePhotoMeasurements } from './core.js';
 const revisions = new WeakMap();
 
 export function openDatabase() {
@@ -33,9 +33,30 @@ export function transact(db, stores, mode, operation) {
 export async function loadWorkspace(db) {
   let request;
   await transact(db, ['state'], 'readonly', tx => { request = tx.objectStore('state').get('workspace'); });
-  const workspace = request.result == null ? emptyWorkspace() : validateWorkspace(request.result);
+  const raw = request.result;
+  let workspace = raw == null ? emptyWorkspace() : validateWorkspace(raw);
   revisions.set(db, workspace.revision);
+  // Einmalige, verlustfreie Überführung auf Messwerte je Foto (Schema 3).
+  if (raw != null && raw.schemaVersion < SCHEMA) {
+    migratePhotoMeasurements(workspace, await readCameraPositions(db));
+    workspace = await writeWorkspace(db, workspace);
+  }
   return workspace;
+}
+
+// Kameraposition aus den Bilddatensätzen früherer Fassungen (nur für die Überführung).
+function readCameraPositions(db) {
+  return new Promise((resolve, reject) => {
+    const positions = new Map();
+    const request = db.transaction('photos').objectStore('photos').openCursor();
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) { resolve(positions); return; }
+      try { positions.set(cursor.value.id, validateCameraPosition(cursor.value.cameraPosition)); } catch { /* ungültige Werte überspringen */ }
+      cursor.continue();
+    };
+  });
 }
 
 export async function writeWorkspace(db, workspace, photos = [], replace = false, removeIds = []) {

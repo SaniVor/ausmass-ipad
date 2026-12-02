@@ -1,4 +1,3 @@
-import { asCentimetres, calibrationStatus } from './core.js';
 import { detachedId, trashId } from './organisation.js';
 import { cameraBase, shortcutName, shortcutURL, blockedByBrowser } from './theta.js';
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
@@ -87,7 +86,59 @@ function viewerScreen(view) {
     <p>${escape(view.date)}</p></div>`;
 }
 
+// Android «Messungen»: je Raum ein Knopf «Projekt · Raum».
+function measurementsScreen(view) {
+  return `<div class="android-title room-title-row"><h1>Messungen</h1><button type="button" class="text-button" data-route="dashboard">Dashboard</button></div>
+    ${view.rows.length ? '' : '<p>Für Ausmassdaten zuerst ein Foto aufnehmen.</p>'}
+    <div class="stack-actions">${view.rows.map(row => `<button type="button" class="secondary-button legacy-room" data-sheet-photo="${row.photoId}">${escape(row.label)}</button>`).join('')}</div>`;
+}
+
+// Android MeasurementEditorScreen: Messblatt eines Fotos.
+export const SHEET_FIELDS = [
+  ['referenceLengthMm', 'Bekannte Referenzlänge (cm)', true], ['referenceDescription', 'Referenzbeschreibung, z. B. Kalibrierstab / bekannte Strecke', false],
+  ['widthMm', 'RB – Raumbreite (cm)', true], ['depthMm', 'RT – Raumtiefe (cm)', true], ['heightMm', 'RH – Raumhöhe (cm)', true],
+  ['underlayMm', 'UB – Unterlagsboden (cm)', true], ['coldWater', 'KW – Kaltwasser', false], ['warmWater', 'WW – Warmwasser', false]];
+
+function sheetScreen(view) {
+  const head = `<div class="viewer-head"><button type="button" class="primary-button" data-sheet-back>← Zurück</button><div class="viewer-titles"><strong>${escape(view.roomName)}</strong><small>Punkt 5 · Messserie</small></div></div>`;
+  const status = `<p data-sheet-status ${view.status ? '' : 'hidden'}>${escape(view.status)}</p>`;
+  if (!view.editing) {
+    const cm = value => value ? `${value} cm` : '';
+    const rows = [['Raumname', view.roomName], ['Aufnahme 1', view.fileName], ['Aufnahme 2', view.secondaryName],
+      ['Bekannte Referenzlänge', cm(view.saved.referenceLengthMm)], ['Referenzbeschreibung', view.saved.referenceDescription],
+      ['RB – Raumbreite', cm(view.saved.widthMm)], ['RT – Raumtiefe', cm(view.saved.depthMm)], ['RH – Raumhöhe', cm(view.saved.heightMm)],
+      ['UB – Unterlagsboden', cm(view.saved.underlayMm)], ['KW – Kaltwasser', view.saved.coldWater], ['WW – Warmwasser', view.saved.warmWater],
+      ['F1 – Rohboden bis Mitte Kameralinse', cm(view.saved.f1Mm)], ['F4 – Seitliches Mass von der Rückwand', cm(view.saved.f4Mm)],
+      ['F5 – Seitliches Mass von der Rückwand', cm(view.saved.f5Mm)]];
+    return `<div class="sheet">${head}<h2 class="sheet-title">Gespeicherte Ausmassdaten</h2><p>Die Werte sind geschützt. Zum Ändern auf „Bearbeiten“ tippen.</p>
+      <section class="card saved-values">${rows.map(([label, value]) => `<div><small>${escape(label)}</small><p>${escape(value?.trim() ? value : 'Nicht angegeben')}</p></div>`).join('')}</section>
+      <button type="button" class="primary-button wide-button" data-sheet-edit>Bearbeiten</button>${status}</div>`;
+  }
+  const input = ([key, label, numeric]) => `<div class="android-field"><label for="sheet-${key}">${escape(label)}</label><input id="sheet-${key}" data-sheet-field="${key}" ${numeric ? 'inputmode="decimal"' : ''} maxlength="${numeric ? 20 : 200}" autocomplete="off" value="${escape(view.form[key])}"></div>`;
+  const field = key => input(SHEET_FIELDS.find(entry => entry[0] === key));
+  const series = view.candidates.length
+    ? `<h3 class="sheet-subtitle">Aufnahme 2 auswählen:</h3><div class="stack-actions">${view.candidates.map(item => `<button type="button" class="primary-button" data-sheet-secondary="${item.id}">${item.chosen ? '✓ ' : ''}${escape(item.name)}</button>`).join('')}</div>`
+    : '<p class="help-text">Noch keine zweite Aufnahme mit gleichem Raumnamen vorhanden.</p>';
+  const f = ['f1Mm', 'f4Mm', 'f5Mm'].map((key, index) => `<div class="android-field"><label for="sheet-${key}">${['F1', 'F4', 'F5'][index]} (cm)</label><input id="sheet-${key}" data-sheet-field="${key}" inputmode="decimal" maxlength="20" autocomplete="off" value="${escape(view.form[key])}"></div>`).join('');
+  return `<div class="sheet">${head}
+    ${view.hasSaved ? '<button type="button" class="secondary-button wide-button" data-sheet-cancel>Abbrechen</button>' : ''}
+    <h2 class="sheet-title">THETA-Messserie</h2><p>Aufnahme 1: ${escape(view.fileName)}</p>${series}
+    <p data-sheet-series ${view.form.secondaryPhotoId ? '' : 'hidden'}>Messserie bereit: 2 THETA-Aufnahmen</p>
+    <h2 class="sheet-title">Kalibrierung</h2><p>Eine bekannte reale Strecke setzt den metrischen Massstab für die spätere 3D-Berechnung.</p>
+    ${field('referenceLengthMm')}${field('referenceDescription')}
+    <section class="card"><h3 class="sheet-subtitle">Kalibrierstatus</h3><p data-sheet-calibration>${escape(view.calibration)}</p><p class="help-text">Qualitätsgrenze für kritische Sanitärpunkte: maximal ±5 mm</p></section>
+    <h2 class="sheet-title">Referenzwerte – manuell vor Ort gemessen</h2><p>RB = Raumbreite · RT = Raumtiefe · RH = Raumhöhe</p>
+    ${field('widthMm')}${field('depthMm')}${field('heightMm')}
+    <h3 class="sheet-subtitle">Manuelle Zusatzangaben</h3>${field('underlayMm')}${field('coldWater')}${field('warmWater')}
+    <div class="android-dimensions" style="grid-template-columns:repeat(3,minmax(0,1fr))">${f}</div>
+    <p class="help-text" style="margin:0">F1: Rohboden bis Mitte der Kameralinse.</p><p class="help-text" style="margin:0">F4 und F5: Seitliche Masse von der Rückwand.</p>
+    <section class="card"><h3 class="sheet-subtitle">Messregeln</h3><p>• Referenz bevorzugt Dusche-/Badewannenseite.</p><p>• Bei schräger Referenzseite wird von der geraden Wand gemessen.</p><p>• Aussparung direkt an Seitenwand: nur Grösse.</p><p>• Freie Aussparung: Grösse plus Distanz.</p><p>• Kritische Sanitärpunkte: Ziel besser als ±5 mm.</p></section>
+    <button type="button" class="primary-button wide-button" data-sheet-save>Ausmassdaten speichern</button>${status}
+    <p class="help-text">Hinweis: V2.5 exportiert zusätzlich messdaten.json mit den gespeicherten Eingabewerten. Bilder und Messdaten liegen gemeinsam unter Download/Ausmass/&lt;Raum&gt;/.</p></div>`;
+}
+
 export function renderAndroidScreen({ main, workspace, project, room, page, editing, photoNames, theta, capture, captureEntries = [], views = {}, callbacks }) {
+  if (views.sheet) { main.innerHTML = sheetScreen(views.sheet); return false; }
   if (views.viewer) { main.innerHTML = viewerScreen(views.viewer); return false; }
   const projects = workspace.projects.filter(p => p.id !== trashId && p.id !== detachedId);
   const detached = workspace.projects.find(p => p.id === detachedId);
@@ -106,18 +157,9 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
     main.innerHTML = galleryScreen(views.gallery);
   } else if (page === 'gallery') {
     if (!room) main.innerHTML = noRoom();
-    else main.innerHTML = `${title('Ausmass – Aufnahmen', project?.name)}<section class="card"><div class="room-title-row"><h2>${escape(room.name)}</h2><button class="secondary-button" data-rename>Raumname bearbeiten</button></div><p>Raum für die nächsten importierten Aufnahmen. Andere Räume links auswählen.</p><div class="dashboard-actions"><button class="primary-button" data-import>Foto / Panorama importieren</button><button class="secondary-button" data-route="theta">THETA X – Übernahme</button></div><p class="help-text">Direktes Auslösen der THETA X ist in der Web-Version nicht verfügbar.</p><button class="primary-button wide-button" data-route="measurements">Ausmassdaten / Messen</button></section><section class="card"><div class="card-heading photos-heading"><h2>Galerie <span>${views.roomItems.length}</span></h2><button class="text-button" data-route="all-photos">Alle Aufnahmen</button><button class="text-button" data-route="projects">Projekte</button></div><p class="help-text" data-photo-status ${views.photoStatus ? '' : 'hidden'}>${escape(views.photoStatus || '')}</p>${views.roomItems.length ? `<div class="gallery-grid">${galleryTiles(views.roomItems, { exportBusy: views.exportBusy })}</div>` : '<p class="gallery-empty">Noch keine Aufnahmen vorhanden.</p>'}<p class="help-text">Aufnahme antippen → 360° Viewer oder Ausmassdaten / Messen.</p></section>`;
+    else main.innerHTML = `${title('Ausmass – Aufnahmen', project?.name)}<section class="card"><div class="room-title-row"><h2>${escape(room.name)}</h2><button class="secondary-button" data-rename>Raumname bearbeiten</button></div><p>Raum für die nächsten importierten Aufnahmen. Andere Räume links auswählen.</p><div class="dashboard-actions"><button class="primary-button" data-import>Foto / Panorama importieren</button><button class="secondary-button" data-route="theta">THETA X – Übernahme</button></div><p class="help-text">Direktes Auslösen der THETA X ist in der Web-Version nicht verfügbar.</p><button class="primary-button wide-button" data-room-sheet>Ausmassdaten / Messen</button></section><section class="card"><div class="card-heading photos-heading"><h2>Galerie <span>${views.roomItems.length}</span></h2><button class="text-button" data-route="all-photos">Alle Aufnahmen</button><button class="text-button" data-route="projects">Projekte</button></div><p class="help-text" data-photo-status ${views.photoStatus ? '' : 'hidden'}>${escape(views.photoStatus || '')}</p>${views.roomItems.length ? `<div class="gallery-grid">${galleryTiles(views.roomItems, { exportBusy: views.exportBusy })}</div>` : '<p class="gallery-empty">Noch keine Aufnahmen vorhanden.</p>'}<p class="help-text">Aufnahme antippen → 360° Viewer oder Ausmassdaten / Messen.</p></section>`;
   } else if (page === 'measurements') {
-    if (!room) main.innerHTML = noRoom();
-    else {
-      const locked = room.measurementSaved && !editing;
-      const photoSelect = (key,label) => `<label for="${key}">${label}</label><select id="${key}" name="${key}" data-photo-select><option value="">Nicht gewählt</option>${room.photoIds.map(id=>`<option value="${id}" ${room[key]===id?'selected':''}>${escape(photoNames.get(id) || 'Aufnahme '+(room.photoIds.indexOf(id)+1))}</option>`).join('')}</select>`;
-      const field = (key,label,value,numeric = false) => `<div class="android-field"><label for="${key}">${label}</label><input id="${key}" name="${key}" ${numeric?'inputmode="decimal"':''} value="${escape(value)}" maxlength="${numeric?'20':'100000'}" autocomplete="off" ${['widthMm','depthMm','heightMm'].includes(key)?`aria-label="${({widthMm:'Breite',depthMm:'Tiefe',heightMm:'Höhe'})[key]}"`:''}></div>`;
-      main.innerHTML = `${title(room.name, 'Ausmassdaten / Messen · Punkt 5 – Messserie')}<div class="editor-actions">${locked?'<p>Gespeicherte Ausmassdaten. Die Werte sind geschützt.</p><button class="primary-button" data-edit>Bearbeiten</button>':room.measurementSaved?'<button class="secondary-button" data-cancel-edit>Abbrechen</button>':''}<button class="secondary-button" data-route="gallery">← Zurück zu den Aufnahmen</button></div><form id="measurement-form" novalidate><fieldset ${locked?'disabled':''}><section class="card"><h2>THETA-Messserie</h2>${photoSelect('primaryPhotoId','Aufnahme 1')}${photoSelect('secondaryPhotoId','Aufnahme 2')}<p class="help-text">Zwei unterschiedliche Aufnahmen desselben Raums auswählen.</p></section><section class="card"><h2>Kalibrierung</h2><p>Eine bekannte reale Strecke setzt den metrischen Massstab für die spätere 3D-Berechnung.</p>${field('referenceLengthMm','Bekannte Referenzlänge (cm)',asCentimetres(room.referenceLengthMm),true)}${field('referenceDescription','Referenzbeschreibung',room.referenceDescription)}<div class="info-box"><strong>Kalibrierstatus</strong><p id="calibration-status">${escape(calibrationStatus(room))}</p><small>Qualitätsziel für kritische Sanitärpunkte: maximal ±5 mm. Noch kein Genauigkeitsnachweis.</small></div></section><section class="card"><h2>Referenzwerte – manuell vor Ort gemessen</h2><p>RB = Raumbreite · RT = Raumtiefe · RH = Raumhöhe</p><div class="android-dimensions">${field('widthMm','RB – Raumbreite (cm)',asCentimetres(room.widthMm),true)}${field('depthMm','RT – Raumtiefe (cm)',asCentimetres(room.depthMm),true)}${field('heightMm','RH – Raumhöhe (cm)',asCentimetres(room.heightMm),true)}</div></section><section class="card"><h2>Manuelle Zusatzangaben</h2>${field('underlayMm','UB – Unterlagsboden (cm)',asCentimetres(room.underlayMm),true)}${field('coldWater','KW – Kaltwasser',room.coldWater)}${field('warmWater','WW – Warmwasser',room.warmWater)}</section><section class="card"><h2>Kameraposition</h2>${field('f1Mm','F1 – Rohboden bis Mitte Kameralinse (cm)',asCentimetres(room.f1Mm),true)}${field('f4Mm','F4 – Seitliches Mass von der Rückwand (cm)',asCentimetres(room.f4Mm),true)}${field('f5Mm','F5 – Seitliches Mass von der Rückwand (cm)',asCentimetres(room.f5Mm),true)}</section><section class="card"><h2>Notizen zum Raum</h2><label for="room-note" class="sr-only">Notizen zum Raum</label><textarea id="room-note" name="note" maxlength="100000" rows="3">${escape(room.note)}</textarea></section></fieldset><section class="card"><h2>Messregeln</h2><ul class="measurement-rules"><li>Referenz bevorzugt Dusche-/Badewannenseite.</li><li>Bei schräger Referenzseite wird von der geraden Wand gemessen.</li><li>Aussparung direkt an Seitenwand: nur Grösse.</li><li>Freie Aussparung: Grösse plus Distanz.</li><li>Kritische Sanitärpunkte: Ziel besser als ±5 mm.</li></ul></section><p id="measurement-error" class="error" role="alert"></p><div class="editor-actions">${locked?'':'<button type="submit" class="primary-button">Änderungen speichern</button>'}<span id="saved-status" class="help-text">${locked?'Gespeicherte Werte · zur Änderung Bearbeiten wählen.':'Eingabe in Zentimetern. Speicherung intern in Millimetern.'}</span></div></form>`;
-      const form = main.querySelector('#measurement-form');
-      form.oninput = () => callbacks.dirty();
-      form.onsubmit = event => {event.preventDefault(); callbacks.save(new FormData(form));};
-    }
+    main.innerHTML = measurementsScreen(views.measurements);
   } else if (page === 'theta') {
     const camera = theta.camera, size = camera?.imageSize;
     const mb = bytes => (bytes / 1e6).toFixed(1) + ' MB';
@@ -142,8 +184,6 @@ export function renderAndroidScreen({ main, workspace, project, room, page, edit
   main.querySelector('[data-new-capture]')?.addEventListener('click',callbacks.newCapture);
   main.querySelector('[data-rename]')?.addEventListener('click',callbacks.rename);
   main.querySelector('[data-import]')?.addEventListener('click',callbacks.importPhotos);
-  main.querySelector('[data-edit]')?.addEventListener('click',callbacks.edit);
-  main.querySelector('[data-cancel-edit]')?.addEventListener('click',callbacks.cancelEdit);
   main.querySelector('[data-backup]')?.addEventListener('click',callbacks.backup);
   main.querySelector('[data-help]')?.addEventListener('click',callbacks.help);
   main.querySelector('#export-incremental')?.addEventListener('click',callbacks.export);

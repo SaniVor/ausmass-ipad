@@ -1,4 +1,4 @@
-import { uid } from './core.js';
+import { newRoom } from './core.js';
 
 export const detachedId = 'ausmass-bisherige-raeume';
 export const trashId = 'ausmass-papierkorb';
@@ -37,9 +37,9 @@ function takePhoto(workspace, photoId) {
   return found;
 }
 
-// Neuer Raum mit den Werten des bisherigen Raums («Raumnamen und Messdaten werden übernommen»).
+// Neuer, leerer Raum: die Messdaten gehören dem Foto und wandern mit ihm (Android: Messdaten je Foto).
 function roomLike(source, roomName) {
-  return { ...structuredClone(source), id: uid(), name: roomName, photoIds: [], primaryPhotoId: null, secondaryPhotoId: null };
+  return newRoom(roomName);
 }
 
 function place(room, photoId) {
@@ -91,5 +91,9 @@ export function forgetPhoto(workspace, photoId) {
   takePhoto(workspace, photoId);
   workspace.trashedPhotoIds = workspace.trashedPhotoIds.filter(id => id !== photoId);
   delete workspace.photoIndex[photoId];
+  delete workspace.photoMeasurements[photoId];
+  for (const measurement of Object.values(workspace.photoMeasurements)) {
+    if (measurement.secondaryPhotoId === photoId) measurement.secondaryPhotoId = null;
+  }
   pruneDetached(workspace);
 }

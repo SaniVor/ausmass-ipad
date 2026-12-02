@@ -1,5 +1,5 @@
-export const SCHEMA = 2;
-export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {} });
+export const SCHEMA = 3;
+export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {} });
 export const uid = () => crypto.randomUUID();
 
 export function dimension(value) {
@@ -28,7 +28,7 @@ export function centimetres(value, allowZero = false) {
 export const asCentimetres = mm => mm == null ? '' : String(mm / 10).replace('.', ',');
 
 export function validateWorkspace(input) {
-  if (!input || ![1, SCHEMA].includes(input.schemaVersion) || !Array.isArray(input.projects) || input.projects.length > 500) {
+  if (!input || ![1, 2, SCHEMA].includes(input.schemaVersion) || !Array.isArray(input.projects) || input.projects.length > 500) {
     throw new Error('Unbekanntes oder beschädigtes Sicherungsformat.');
   }
   const ids = new Set();
@@ -81,7 +81,9 @@ export function validateWorkspace(input) {
             f1Mm: mm(room.f1Mm ?? null), f4Mm: mm(room.f4Mm ?? null, true), f5Mm: mm(room.f5Mm ?? null, true),
             referenceLengthMm: mm(room.referenceLengthMm ?? null), referenceDescription: text(room.referenceDescription ?? ''),
             primaryPhotoId, secondaryPhotoId,
-            measurementSaved: typeof room.measurementSaved === 'boolean' ? room.measurementSaved : [room.widthMm, room.depthMm, room.heightMm].some(v => v != null) || !!room.note
+            measurementSaved: typeof room.measurementSaved === 'boolean' ? room.measurementSaved : [room.widthMm, room.depthMm, room.heightMm].some(v => v != null) || !!room.note,
+            // Zeitpunkt des Entwurfs für die nächste Aufnahme (Android: project_measurement_<Raum>_updatedAt).
+            draftUpdatedAt: room.draftUpdatedAt == null ? null : date(room.draftUpdatedAt)
           };
         })
       };
@@ -109,7 +111,63 @@ export function validateWorkspace(input) {
       capturedAt: typeof entry?.capturedAt === 'string' && Number.isFinite(Date.parse(entry.capturedAt)) ? entry.capturedAt : null
     };
   }
+  // Messwerte je Foto wie Android MeasurementStore (Schlüssel = Foto).
+  const measurements = input.photoMeasurements && typeof input.photoMeasurements === 'object' ? input.photoMeasurements : {};
+  result.photoMeasurements = {};
+  for (const [photoId, value] of Object.entries(measurements)) {
+    if (!photoIds.has(photoId) || !value || typeof value !== 'object') continue;
+    result.photoMeasurements[photoId] = cleanMeasurement(value, photoIds, photoId);
+  }
   return result;
+}
+
+const anyMm = value => Number.isInteger(value) && value >= 0 && value <= 2147483647 ? value : null;
+const shortText = (value, limit = 100000) => typeof value === 'string' ? value.slice(0, limit) : '';
+export const MEASUREMENT_LENGTHS = ['widthMm', 'depthMm', 'heightMm', 'underlayMm', 'referenceLengthMm', 'f1Mm', 'f4Mm', 'f5Mm'];
+export const MEASUREMENT_TEXTS = ['coldWater', 'warmWater', 'referenceDescription'];
+
+export function cleanMeasurement(value, photoIds, ownId) {
+  const result = { roomName: shortText(value.roomName, 200) };
+  for (const key of MEASUREMENT_LENGTHS) result[key] = anyMm(value[key]);
+  for (const key of MEASUREMENT_TEXTS) result[key] = shortText(value[key]);
+  result.note = shortText(value.note);
+  result.maxAllowedErrorMm = Number.isInteger(value.maxAllowedErrorMm) ? value.maxAllowedErrorMm : 5;
+  result.secondaryPhotoId = typeof value.secondaryPhotoId === 'string' && photoIds.has(value.secondaryPhotoId) && value.secondaryPhotoId !== ownId ? value.secondaryPhotoId : null;
+  result.updatedAt = validDate(value.updatedAt);
+  return result;
+}
+
+export const hasCameraValues = m => m?.f1Mm != null || m?.f4Mm != null || m?.f5Mm != null;
+
+// Android MeasurementDataExporter.export: messdaten.json nur, wenn etwas erfasst ist.
+export const hasMeasurementValues = m => !!m && (m.widthMm != null || m.depthMm != null || m.heightMm != null || m.underlayMm != null
+  || !!m.coldWater?.trim() || !!m.warmWater?.trim() || m.referenceLengthMm != null || !!m.referenceDescription?.trim()
+  || !!m.secondaryPhotoId || hasCameraValues(m));
+
+// Überführung aus Fassungen vor Schema 3 (Messwerte je Raum): Raumwerte an jedes Foto des Raums,
+// Kameraposition vom Foto selbst (früher im Bilddatensatz), Raumwerte bleiben als Entwurf erhalten.
+export function migratePhotoMeasurements(workspace, cameraPositions) {
+  const photoIds = new Set(Object.keys(workspace.photoIndex));
+  for (const project of workspace.projects) {
+    for (const room of project.rooms) {
+      const roomValues = Object.fromEntries([...MEASUREMENT_LENGTHS, ...MEASUREMENT_TEXTS].map(key => [key, room[key]]));
+      const roomHasValues = room.measurementSaved || hasMeasurementValues(roomValues) || !!room.note.trim();
+      if (room.draftUpdatedAt == null && roomHasValues) room.draftUpdatedAt = room.updatedAt;
+      for (const photoId of room.photoIds) {
+        if (workspace.photoMeasurements[photoId]) continue;
+        const camera = cameraPositions.get(photoId);
+        const measurement = cleanMeasurement({ ...roomValues, roomName: room.name, note: room.note,
+          f1Mm: camera && hasCameraValues(camera) ? camera.f1Mm : room.f1Mm,
+          f4Mm: camera && hasCameraValues(camera) ? camera.f4Mm : room.f4Mm,
+          f5Mm: camera && hasCameraValues(camera) ? camera.f5Mm : room.f5Mm,
+          secondaryPhotoId: photoId === room.primaryPhotoId ? room.secondaryPhotoId : null,
+          updatedAt: room.measurementSaved ? room.updatedAt : null }, photoIds, photoId);
+        if (roomHasValues || hasCameraValues(measurement)) workspace.photoMeasurements[photoId] = measurement;
+      }
+    }
+  }
+  workspace.schemaVersion = SCHEMA;
+  return workspace;
 }
 const TRASH_ID = 'ausmass-papierkorb', DETACHED_ID = 'ausmass-bisherige-raeume';
 const validDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
@@ -120,20 +178,80 @@ export function newRoom(roomName) {
     f1Mm: null, f4Mm: null, f5Mm: null, referenceLengthMm: null, referenceDescription: '', primaryPhotoId: null, secondaryPhotoId: null, measurementSaved: false };
 }
 
-export function calibrationStatus(room) {
-  if (!room.primaryPhotoId || !room.secondaryPhotoId) return 'Noch nicht bereit: zweite THETA-Aufnahme fehlt.';
-  if (!room.referenceLengthMm) return 'Noch nicht bereit: bekannte Referenzlänge fehlt.';
-  return 'Messserie und Referenz erfasst. Die automatische Geometrie-Berechnung ist noch nicht enthalten.';
+// ---------- Export wie Android (MeasurementDataExporter.kt, OriginalPhotoExporter.kt, ProjectStore.kt) ----------
+
+export const emptyMeasurement = () => cleanMeasurement({}, new Set(), '');
+
+// Unzulässige Zeichen wie Android ersetzen (zusätzlich «\», das in iPad-Pfaden nicht vorkommen darf).
+export function safePathPart(value) {
+  return String(value).trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'Ohne Raumname';
 }
 
-export function androidMeasurements(room, photoNames) {
-  return { schemaVersion: 1, roomName: room.name, updatedAtEpochMs: Date.parse(room.updatedAt),
-    photos: { primary: photoNames.get(room.primaryPhotoId) ?? null, secondary: photoNames.get(room.secondaryPhotoId) ?? null },
-    manualDimensions: { rbMm: room.widthMm, rtMm: room.depthMm, rhMm: room.heightMm, source: 'MANUAL', uncertaintyMm: null },
-    manualAdditions: { ubMm: room.underlayMm, kw: room.coldWater, ww: room.warmWater },
-    calibration: { referenceLengthMm: room.referenceLengthMm, referenceDescription: room.referenceDescription, maxAllowedErrorMm: 5 },
-    cameraPosition: { f1Mm: room.f1Mm, f4Mm: room.f4Mm, f5Mm: room.f5Mm },
-    points: [], note: room.note };
+// Android exportFolder: «<Projekt(22)> – <Raum(22)> [Kennung]».
+export const exportFolder = (project, room) => `${project.name.slice(0, 22)} – ${room.name.slice(0, 22)} [${room.id}]`;
+const withoutExtension = fileName => { const dot = fileName.lastIndexOf('.'); return dot >= 0 ? fileName.slice(0, dot) : fileName; };
+const cameraOf = m => ({ f1Mm: m.f1Mm ?? null, f4Mm: m.f4Mm ?? null, f5Mm: m.f5Mm ?? null });
+
+export function measurementJson(photoName, secondaryName, roomName, m) {
+  const json = { schemaVersion: 1, roomName, updatedAtEpochMs: m.updatedAt ? Date.parse(m.updatedAt) : 0,
+    photos: { primary: photoName, secondary: secondaryName ?? null },
+    manualDimensions: { rbMm: m.widthMm, rtMm: m.depthMm, rhMm: m.heightMm, source: 'MANUAL', uncertaintyMm: null },
+    manualAdditions: { ubMm: m.underlayMm, kw: m.coldWater, ww: m.warmWater },
+    calibration: { referenceLengthMm: m.referenceLengthMm, referenceDescription: m.referenceDescription, maxAllowedErrorMm: m.maxAllowedErrorMm } };
+  if (hasCameraValues(m)) json.cameraPosition = cameraOf(m);
+  json.points = [];
+  // Notizen aus früheren iPad-Fassungen werden weiter mitgeführt (Android kennt kein Notizfeld).
+  if (m.note?.trim()) json.note = m.note;
+  return json;
+}
+
+export const cameraJson = (photoName, roomName, m) => ({ schemaVersion: 1, photo: photoName, roomName, cameraPosition: cameraOf(m) });
+
+// Lage eines Fotos für den Export: Projektordner oder (ohne Projekt) der Raumname.
+export function exportPlace(workspace, photoId) {
+  for (const project of workspace.projects) {
+    const room = project.rooms.find(entry => entry.photoIds.includes(photoId));
+    if (!room) continue;
+    const folder = project.id === DETACHED_ID ? null : exportFolder(project, room);
+    const nameOf = id => workspace.photoIndex[id]?.name || `${id}.jpg`;
+    // Fotos im selben Zielordner mit gleichem Dateinamen (z. B. zurückgesetzter Kamerazähler) erhalten die Kennung angehängt.
+    const neighbours = folder != null ? room.photoIds : project.rooms.filter(entry => entry.name === room.name).flatMap(entry => entry.photoIds);
+    const clash = neighbours.some(id => id !== photoId && nameOf(id).toLowerCase() === nameOf(photoId).toLowerCase());
+    const photoName = clash ? `${withoutExtension(nameOf(photoId))}_${photoId.slice(0, 8)}${nameOf(photoId).slice(withoutExtension(nameOf(photoId)).length)}` : nameOf(photoId);
+    const stored = workspace.photoMeasurements[photoId] ?? emptyMeasurement();
+    const roomName = folder != null || !stored.roomName.trim() ? room.name : stored.roomName;
+    return { project, room, folder, photoName, measurement: stored, roomName,
+      original: `Ausmass/${safePathPart(folder ?? room.name)}/Originale/${photoName}`,
+      camera: `Ausmass/${safePathPart(folder ?? roomName)}/${withoutExtension(photoName)}-kameraposition.json`,
+      data: `Ausmass/${safePathPart(folder ?? roomName)}/messdaten.json` };
+  }
+  return null;
+}
+
+export const secondaryName = (workspace, m) => m.secondaryPhotoId ? exportPlace(workspace, m.secondaryPhotoId)?.photoName ?? null : null;
+
+// Android exportAllExistingData: Originale (ohne Papierkorb), kameraposition.json je Foto mit Werten,
+// messdaten.json ohne Projekt je Foto (letztes gewinnt), im Projekt die jüngsten Messdaten je Raumordner.
+export function planExport(workspace, newestFirst) {
+  const trashed = new Set(workspace.trashedPhotoIds), originals = [], files = new Map(), latest = new Map();
+  for (const photoId of newestFirst) {
+    const place = exportPlace(workspace, photoId);
+    if (!place) continue;
+    const m = place.measurement;
+    if (!trashed.has(photoId)) originals.push({ photoId, path: place.original });
+    if (hasCameraValues(m)) files.set(place.camera, cameraJson(place.photoName, place.roomName, m));
+    if (place.folder == null) {
+      if (hasMeasurementValues(m)) files.set(place.data, measurementJson(place.photoName, secondaryName(workspace, m), place.roomName, m));
+    } else {
+      const time = m.updatedAt ? Date.parse(m.updatedAt) : 0, previous = latest.get(place.folder);
+      if (!previous || time > previous.time) latest.set(place.folder, { place, time });
+    }
+  }
+  for (const { place } of latest.values()) {
+    const m = place.measurement;
+    if (hasMeasurementValues(m)) files.set(place.data, measurementJson(place.photoName, secondaryName(workspace, m), place.roomName, m));
+  }
+  return { originals, files };
 }
 
 export function roomIn(workspace, roomId) {
@@ -173,6 +291,10 @@ export function validateBackup(manifest, files) {
     const entry = workspace.photoIndex[photo.id];
     if (entry && !entry.name) entry.name = photo.name;
     if (entry && !entry.capturedAt) entry.capturedAt = photo.capturedAt;
+  }
+  // Sicherungen vor Schema 3: dieselbe Überführung wie beim ersten Start.
+  if (manifest.workspace.schemaVersion < SCHEMA) {
+    migratePhotoMeasurements(workspace, new Map(photos.map(photo => [photo.id, photo.cameraPosition])));
   }
   return { workspace, photos };
 }

@@ -1,4 +1,4 @@
-import { emptyWorkspace, uid, name, centimetres, asCentimetres, androidMeasurements, newRoom, roomIn, validateBackup } from './core.js';
+import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, planExport, MEASUREMENT_LENGTHS } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace, getPhoto } from './db.js';
 import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
@@ -20,10 +20,11 @@ const selection = new Set();
 let gallery = { trash: false, query: '', projectId: null, parent: 'dashboard', selecting: false, chosen: new Set() };
 let projectsView = { selecting: false, chosen: new Set(), status: '' };
 let viewer = null, viewerHandle = null, photoStatus = '', exportBusy = false;
+// Messblatt eines Fotos (Android MeasurementEditorScreen); liegt über Viewer bzw. Messungen-Liste.
+let sheet = null;
 const thumbs = new Map();
 const userProjects = () => workspace.projects.filter(isUserProject);
 const cameraFields = ['f1Mm','f4Mm','f5Mm'];
-const dimensionFields = ['widthMm','depthMm','heightMm',...cameraFields];
 // Aufnahmeseite wie Android v2.6.9: Zustand überlebt render(), damit Eingaben, Status und Sitzungsfotos bleiben.
 const CAPTURE_KEYS = ['widthMm','depthMm','heightMm','underlayMm','coldWater','warmWater','referenceLengthMm','referenceDescription',...cameraFields];
 const CAPTURE_TEXT = new Set(['coldWater','warmWater','referenceDescription']);
@@ -31,7 +32,6 @@ const CAPTURE_READY = 'Bereit für neue THETA-Aufnahme';
 const blankCaptureFields = () => Array(CAPTURE_KEYS.length).fill('');
 let capture = { projectId: null, legacyName: null, parent: 'dashboard', roomName: '', fields: blankCaptureFields(), more: false, status: CAPTURE_READY };
 const sessionPhotoIds = [], captureCardStatus = new Map(), captureEditing = new Map();
-const mayBeZero = key => key === 'f4Mm' || key === 'f5Mm' || key === 'underlayMm';
 const photoNames = new Map();
 let photoURLs = [], backupURL, noticeTimer, waitingWorker, loadingPhotos = 0;
 const currentProject = () => workspace.projects.find(project => project.id === projectId);
@@ -96,7 +96,7 @@ function renderNavigation() {
   $('#room-list').querySelectorAll('[data-room]').forEach(button => button.onclick = () => {
     if (busy || !leaveEditor()) return;
     roomId = button.dataset.room;
-    page = 'gallery'; editing = false; selection.clear(); viewer = null;
+    page = 'gallery'; editing = false; selection.clear(); viewer = null; sheet = null;
     dirty = false;
     render();
     $('#main').focus({ preventScroll: true });
@@ -107,7 +107,7 @@ function navigate(next) {
   if (busy || !leaveEditor()) return;
   if (next === 'all-photos') { openGallery('dashboard', null); return; }
   if (next === 'projects' && page !== 'projects') projectsView = { selecting: false, chosen: new Set(), status: '' };
-  dirty=false; editing=false; selection.clear(); viewer = null; page=next; render(); window.scrollTo(0,0);
+  dirty=false; editing=false; selection.clear(); viewer = null; sheet = null; page=next; render(); window.scrollTo(0,0);
 }
 document.querySelectorAll('[data-page]').forEach(button=>button.onclick=()=>navigate(button.dataset.page));
 
@@ -116,9 +116,9 @@ function render() {
   viewerHandle?.dispose(); viewerHandle = null;
   photoURLs.forEach(URL.revokeObjectURL); photoURLs=[];
   const token=++loadingPhotos, room=currentRoom();
-  const entries = page === 'captures' && !viewer ? captureEntries() : [];
   const views = buildViews(room);
-  const hasPhotos=renderAndroidScreen({main:$('#main'),workspace,project:currentProject(),room,page,editing,photoNames,theta,capture,captureEntries:entries,views,callbacks:{
+  const entries = page === 'captures' && !views.viewer && !views.sheet ? captureEntries() : [];
+  renderAndroidScreen({main:$('#main'),workspace,project:currentProject(),room,page,editing,photoNames,theta,capture,captureEntries:entries,views,callbacks:{
     navigate,
     newCapture: () => openCapture(null),
     thetaCheck,
@@ -128,35 +128,21 @@ function render() {
     renameProject: id => { projectBeingEdited = id; openName('rename-project'); },
     rename:()=>openName('rename'),
     importPhotos:()=>$('#photo-input').click(),
-    edit:()=>{editing=true;dirty=false;render();},
-    cancelEdit:()=>{editing=false;dirty=false;render();},
     backup:()=>$('#open-backup').click(),
     help:()=>$('#open-help').click(),
-    export:exportIncremental,
-    dirty:()=>{dirty=true;$('#saved-status').textContent='Noch nicht gespeichert';$('#measurement-error').textContent='';},
-    save:form=>run(async()=>{
-      const next=structuredClone(workspace), target=roomIn(next,roomId);
-      for (const key of [...dimensionFields, 'referenceLengthMm']) target[key] = centimetres(form.get(key), mayBeZero(key));
-      target.underlayMm=centimetres(form.get('underlayMm'),true);
-      for(const key of ['coldWater','warmWater','referenceDescription','note'])target[key]=String(form.get(key)??'');
-      target.primaryPhotoId=String(form.get('primaryPhotoId')||'')||null;
-      target.secondaryPhotoId=String(form.get('secondaryPhotoId')||'')||null;
-      if(target.secondaryPhotoId && (!target.primaryPhotoId||target.secondaryPhotoId===target.primaryPhotoId))throw new Error('Bitte zwei unterschiedliche Aufnahmen wählen.');
-      target.measurementSaved=true;target.updatedAt=new Date().toISOString();
-      workspace=await writeWorkspace(db,next);dirty=false;editing=false;render();window.scrollTo(0,0);notify('Masse und Notizen gespeichert.');
-    },'#measurement-error')
+    export:exportIncremental
   }});
-  if (viewer) { bindViewer(views.viewer); return; }
+  if (views.sheet) { bindSheet(); return; }
+  if (views.viewer) { bindViewer(views.viewer); return; }
   if (page === 'captures') bindCapture(entries, token);
   if (page === 'all-photos') bindGallery(views.gallery, token);
-  if (page === 'gallery' && room) bindTiles($('#main'), views.roomItems, token, {});
-  if (page === 'projects') bindProjects();
-  if(room && page==='measurements'){
-    for(const id of room.photoIds)getPhoto(db,id).then(photo=>{
-      photoNames.set(id,photo.name);if(token!==loadingPhotos)return;
-      document.querySelectorAll('select[data-photo-select] option').forEach(option=>{if(option.value===id)option.textContent=photo.name;});
-    }).catch(report);
+  if (page === 'gallery' && room) {
+    bindTiles($('#main'), views.roomItems, token, {});
+    const open = $('#main [data-room-sheet]');
+    if (open) open.onclick = () => views.roomItems.length ? openSheet(views.roomItems[0].id) : navigate('measurements');
   }
+  if (page === 'projects') bindProjects();
+  if (page === 'measurements') $('#main').querySelectorAll('[data-sheet-photo]').forEach(button => { button.onclick = () => openSheet(button.dataset.sheetPhoto); });
 }
 
 // ---------- Fotos: Lage, Papierkorb, Vorschau ----------
@@ -268,7 +254,7 @@ function openGallery(parent, scopeProjectId) {
   if (busy || !leaveEditor()) return;
   gallery = { trash: false, query: '', projectId: scopeProjectId, parent, selecting: false, chosen: new Set() };
   photoStatus = '';
-  dirty = false; editing = false; viewer = null;
+  dirty = false; editing = false; viewer = null; sheet = null;
   page = 'all-photos';
   render();
   window.scrollTo(0, 0);
@@ -373,13 +359,7 @@ async function exportSingle(id) {
 function bindViewer(view) {
   const main = $('#main'), id = viewer.photoId;
   main.querySelector('[data-viewer-back]').onclick = closeViewer;
-  main.querySelector('[data-viewer-measure]').onclick = () => {
-    const found = locatePhoto(workspace, id);
-    if (!found) return;
-    viewer = null;
-    projectId = found.project.id; roomId = found.room.id;
-    navigate('measurements');
-  };
+  main.querySelector('[data-viewer-measure]').onclick = () => openSheet(id);
   const exporter = main.querySelector('[data-viewer-export]');
   exporter.addEventListener('pointerdown', () => prefetchPhoto(id));
   exporter.onclick = () => exportSingle(id);
@@ -397,6 +377,12 @@ function bindViewer(view) {
 // ---------- Seitenmodelle ----------
 
 function buildViews(room) {
+  if (sheet) {
+    const view = sheetView();
+    if (view) return { sheet: view };
+    sheet = null;
+  }
+  if (page === 'measurements') return { measurements: { rows: measurementRows() } };
   if (viewer) {
     const found = locatePhoto(workspace, viewer.photoId);
     if (!found) viewer = null;
@@ -577,14 +563,136 @@ function assignDialog({ preselected = null, presetProjectId = null }) {
 
 // Schutz wie Android protectedPhotoPaths: Fotos mit gespeicherten Messdaten oder in einer Messserie.
 async function isProtected(id) {
-  const found = locatePhoto(workspace, id);
-  if (!found) return false;
-  if (found.room.measurementSaved) return true;
-  try {
-    const photo = await getPhoto(db, id);
-    return Object.values(photo.cameraPosition ?? {}).some(value => value != null);
-  } catch { return false; }
+  return isLinked(id);
 }
+const isLinked = id => !!workspace.photoMeasurements[id] || Object.values(workspace.photoMeasurements).some(m => m.secondaryPhotoId === id);
+
+// ---------- Messungen und Messblatt je Foto (Android MainActivity: MEASUREMENTS, MeasurementEditorScreen) ----------
+
+// Android: je (Projektraum bzw. Raumname ohne Projekt) das Foto mit den jüngsten Messdaten; Papierkorb nur, wenn verknüpft.
+function measurementRows() {
+  const trashed = trashedSet(), groups = new Map();
+  for (const entry of photoEntries({}).concat(photoEntries({ trash: true }))) {
+    if (trashed.has(entry.id) && !isLinked(entry.id)) continue;
+    const legacy = entry.project.id === detachedId;
+    const key = legacy ? 'legacy:' + entry.room.name : entry.room.id;
+    const time = Date.parse(workspace.photoMeasurements[entry.id]?.updatedAt ?? '') || 0;
+    const current = groups.get(key);
+    if (!current || time > current.time) groups.set(key, { photoId: entry.id, time, label: legacy ? entry.room.name : `${entry.project.name} · ${entry.room.name}` });
+  }
+  const key = row => row.label.toLowerCase();
+  return [...groups.values()].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+}
+
+const SHEET_KEYS = ['referenceLengthMm', 'referenceDescription', 'widthMm', 'depthMm', 'heightMm', 'underlayMm', 'coldWater', 'warmWater', 'f1Mm', 'f4Mm', 'f5Mm'];
+const sheetForm = m => ({ ...Object.fromEntries(SHEET_KEYS.map(key => [key, MEASUREMENT_LENGTHS.includes(key) ? asCentimetres(m[key]) : String(m[key] ?? '')])), secondaryPhotoId: m.secondaryPhotoId });
+
+function openSheet(photoId) {
+  if (busy || !locatePhoto(workspace, photoId)) return;
+  const saved = workspace.photoMeasurements[photoId] ?? emptyMeasurement();
+  sheet = { photoId, editing: !saved.updatedAt, form: sheetForm(saved), status: '' };
+  render();
+  window.scrollTo(0, 0);
+}
+
+// Android: andere Fotos desselben Projektraums bzw. (ohne Projekt) mit gleichem Raumnamen, nicht im Papierkorb; dazu die gewählte Aufnahme 2.
+function sheetCandidates(found) {
+  const trashed = trashedSet(), legacy = found.project.id === detachedId;
+  return photoEntries({}).filter(entry => entry.id !== sheet.photoId && (entry.id === sheet.form.secondaryPhotoId
+    || (!trashed.has(entry.id) && (legacy ? entry.project.id === detachedId && entry.room.name === found.room.name : entry.room.id === found.room.id))));
+}
+
+// Android parseCmToMm: Komma oder Punkt, gerundet auf mm; Unlesbares bleibt leer.
+function lenientMm(text) {
+  const value = Number(String(text).trim().replace(',', '.'));
+  if (!String(text).trim() || !Number.isFinite(value)) return null;
+  const mm = Math.round(value * 10);
+  return mm >= 0 && mm <= 2147483647 ? mm : null;
+}
+
+function calibrationText(form) {
+  if (!form.secondaryPhotoId) return 'Noch nicht bereit: zweite THETA-Aufnahme fehlt.';
+  if (lenientMm(form.referenceLengthMm) == null) return 'Noch nicht bereit: bekannte Referenzlänge fehlt.';
+  return 'Bereit für Geometrie-Berechnung ✓';
+}
+
+function sheetView() {
+  const found = locatePhoto(workspace, sheet.photoId);
+  if (!found) return null;
+  const saved = workspace.photoMeasurements[sheet.photoId] ?? emptyMeasurement();
+  const savedForm = sheetForm(saved);
+  const name = id => indexEntry(id).name || 'Aufnahme';
+  return { roomName: found.room.name, fileName: name(sheet.photoId), editing: sheet.editing, hasSaved: !!saved.updatedAt,
+    saved: savedForm, secondaryName: saved.secondaryPhotoId ? name(saved.secondaryPhotoId) : '', form: sheet.form, status: sheet.status,
+    candidates: sheetCandidates(found).map(entry => ({ id: entry.id, name: name(entry.id), chosen: entry.id === sheet.form.secondaryPhotoId })),
+    calibration: calibrationText(sheet.form) };
+}
+
+function closeSheet() {
+  sheet = null;
+  render();
+  window.scrollTo(0, 0);
+}
+
+function bindSheet() {
+  const main = $('#main');
+  main.querySelector('[data-sheet-back]').onclick = closeSheet;
+  const edit = main.querySelector('[data-sheet-edit]');
+  if (edit) edit.onclick = () => {
+    sheet.form = sheetForm(workspace.photoMeasurements[sheet.photoId] ?? emptyMeasurement());
+    sheet.status = ''; sheet.editing = true; render(); window.scrollTo(0, 0);
+  };
+  const cancel = main.querySelector('[data-sheet-cancel]');
+  if (cancel) cancel.onclick = () => {
+    sheet.form = sheetForm(workspace.photoMeasurements[sheet.photoId] ?? emptyMeasurement());
+    sheet.status = 'Änderungen verworfen. Gespeicherte Werte bleiben erhalten.'; sheet.editing = false; render(); window.scrollTo(0, 0);
+  };
+  // Eingaben nur im Zustand ablegen; der Kalibrierstatus wird gezielt nachgeführt (kein Neuzeichnen beim Tippen).
+  main.querySelectorAll('[data-sheet-field]').forEach(input => input.addEventListener('input', () => {
+    sheet.form[input.dataset.sheetField] = input.value;
+    const status = main.querySelector('[data-sheet-calibration]');
+    if (status) status.textContent = calibrationText(sheet.form);
+  }));
+  main.querySelectorAll('[data-sheet-secondary]').forEach(button => { button.onclick = () => {
+    sheet.form.secondaryPhotoId = button.dataset.sheetSecondary;
+    sheet.status = 'Aufnahme 2 gewählt: ' + (indexEntry(button.dataset.sheetSecondary).name || '');
+    const y = window.scrollY; render(); window.scrollTo(0, y);
+  }; });
+  const save = main.querySelector('[data-sheet-save]');
+  if (save) save.onclick = saveSheet;
+}
+
+function saveSheet() {
+  if (busy) return;
+  let camera;
+  try {
+    camera = { f1Mm: captureMm(sheet.form.f1Mm, 'F1'), f4Mm: captureMm(sheet.form.f4Mm, 'F4', true), f5Mm: captureMm(sheet.form.f5Mm, 'F5', true) };
+  } catch (error) { sheet.status = error.message; const element = $('[data-sheet-status]'); if (element) { element.textContent = error.message; element.hidden = false; } return; }
+  const photoId = sheet.photoId;
+  run(async () => {
+    const before = workspace.photoMeasurements[photoId] ?? emptyMeasurement();
+    let saved = false, exported = null;
+    try {
+      const next = structuredClone(workspace), found = locatePhoto(next, photoId);
+      const form = sheet.form, ids = new Set(Object.keys(next.photoIndex));
+      next.photoMeasurements[photoId] = cleanMeasurement({ ...before, roomName: found.room.name, ...camera,
+        widthMm: lenientMm(form.widthMm), depthMm: lenientMm(form.depthMm), heightMm: lenientMm(form.heightMm),
+        underlayMm: lenientMm(form.underlayMm), referenceLengthMm: lenientMm(form.referenceLengthMm),
+        coldWater: form.coldWater.trim(), warmWater: form.warmWater.trim(), referenceDescription: form.referenceDescription.trim(),
+        secondaryPhotoId: form.secondaryPhotoId, maxAllowedErrorMm: 5, updatedAt: new Date().toISOString() }, ids, photoId);
+      workspace = await writeWorkspace(db, next);
+      saved = true;
+      exported = await exportAfterSheet(photoId, before);
+    } catch (error) { console.error(error); }
+    sheet.status = !saved ? 'Speichern fehlgeschlagen'
+      : exported === true ? 'Ausmassdaten gespeichert + exportiert ✓'
+      : exported === false ? 'Ausmassdaten gespeichert ✓ · Export fehlgeschlagen' : 'Ausmassdaten gespeichert ✓';
+    if (saved) { sheet.form = sheetForm(workspace.photoMeasurements[photoId]); sheet.editing = false; }
+  }).then(() => { render(); window.scrollTo(0, 0); });
+}
+
+// Direkter Export folgt mit der nativen Brücke (Paket 4); ohne Brücke kein automatischer Export.
+async function exportAfterSheet() { return null; }
 
 async function askDelete(id) {
   if (busy || exportBusy) return;
@@ -737,7 +845,7 @@ $('#name-form').onsubmit = event => {
     dirty = false;
     $('#name-dialog').close();
     // Wie Android: nach «Anlegen» sofort die Aufnahmeseite des neuen Projekts.
-    if (nameMode === 'project') { resetCapture(nextProject, { parent }); viewer = null; page = 'captures'; }
+    if (nameMode === 'project') { resetCapture(nextProject, { parent }); viewer = null; sheet = null; page = 'captures'; }
     render();
   }, '#name-error');
 };
@@ -772,7 +880,7 @@ function resetCapture(id, { legacyName = null, parent = 'dashboard' } = {}) {
 function openCapture(id, options = {}) {
   if (busy || !leaveEditor()) return;
   resetCapture(id, { parent: page === 'projects' ? 'projects' : 'dashboard', ...options });
-  dirty = false; editing = false; selection.clear(); viewer = null;
+  dirty = false; editing = false; selection.clear(); viewer = null; sheet = null;
   page = 'captures';
   render();
   window.scrollTo(0, 0);
@@ -780,10 +888,21 @@ function openCapture(id, options = {}) {
 
 const captureProject = () => userProjects().find(p => p.id === capture.projectId);
 
-// Werte eines bestehenden Projektraums ins Formular (Android fieldsForRoom); sonst leere Felder.
+// Android fieldsForRoom: Entwurf des Projektraums oder – wenn jünger – die zuletzt an einem Foto des Raums
+// gespeicherten Messdaten; die Kameraposition kommt immer aus dem Entwurf. Ohne Projekt: leere Felder.
 function fieldsForRoom(project, roomName) {
   const room = project?.rooms.find(r => sameName(r.name, roomName));
-  return room ? CAPTURE_KEYS.map(key => CAPTURE_TEXT.has(key) ? String(room[key] ?? '') : asCentimetres(room[key])) : blankCaptureFields();
+  if (!room) return blankCaptureFields();
+  const draftTime = Date.parse(room.draftUpdatedAt ?? '') || 0;
+  let values = room, best = 0;
+  for (const id of room.photoIds) {
+    const m = workspace.photoMeasurements[id], time = Date.parse(m?.updatedAt ?? '') || 0;
+    if (m && time > best) { best = time; if (time > draftTime) values = m; }
+  }
+  return CAPTURE_KEYS.map(key => {
+    const source = cameraFields.includes(key) ? room : values;
+    return CAPTURE_TEXT.has(key) ? String(source[key] ?? '') : asCentimetres(source[key]);
+  });
 }
 
 // Wie parseOptionalMeasurementMm in Android: cm mit höchstens einer Nachkommastelle, intern mm.
@@ -832,12 +951,11 @@ function captureRoom(next, prepared) {
   return room;
 }
 
-// F1/F4/F5 im Raum sind der Entwurf für die nächste Aufnahme (Android: Projektraum-Entwurf).
+// Entwurf des Projektraums für die nächste Aufnahme (Android saveProjectRoom); F1/F4/F5 nur bis zur Aufnahme.
 function storeCaptureValues(room, prepared, keepCamera) {
   Object.assign(room, prepared.values);
   for (const key of cameraFields) room[key] = keepCamera ? prepared.camera[key] : null;
-  room.measurementSaved = true;
-  room.updatedAt = new Date().toISOString();
+  room.draftUpdatedAt = room.updatedAt = new Date().toISOString();
 }
 
 const storageError = error => error?.name === 'QuotaExceededError'
@@ -904,7 +1022,8 @@ function shootCapture() {
     try {
       // Raum, Raumwerte und Foto in einem Schreibvorgang: bei Fehlern entsteht kein leerer Raum.
       const next = structuredClone(workspace), room = captureRoom(next, prepared);
-      if (prepared.hasValues) storeCaptureValues(room, prepared, false);
+      // Android: Entwurf nur im Projektraum; die Werte (mit F1/F4/F5) gehören dem Foto.
+      if (prepared.hasValues && prepared.projectId) storeCaptureValues(room, prepared, false);
       const capturedAt = new Date().toISOString();
       const photo = { id: uid(), name: file.name, type: file.type || 'image/jpeg', size: file.size, data: file,
         thumbnail: await thumbnail(file), cameraPosition: { ...prepared.camera }, capturedAt };
@@ -912,6 +1031,10 @@ function shootCapture() {
       if (!room.primaryPhotoId) room.primaryPhotoId = photo.id;
       room.updatedAt = capturedAt;
       next.photoIndex[photo.id] = { name: photo.name, capturedAt };
+      if (prepared.hasValues) {
+        next.photoMeasurements[photo.id] = cleanMeasurement({ ...prepared.values, ...prepared.camera, roomName: room.name, updatedAt: capturedAt },
+          new Set(Object.keys(next.photoIndex)), photo.id);
+      }
       workspace = await writeWorkspace(db, next, [photo]);
       sessionPhotoIds.unshift(photo.id);
       if (prepared.projectId) { projectId = prepared.projectId; roomId = room.id; }
@@ -1104,7 +1227,7 @@ async function storePhotos(files, targetId, orUnassigned = false) {
     notify(`Bild wird gespeichert: ${file.name}`);
     const photo = { id: uid(), name: file.name, type: file.type || 'application/octet-stream',
       size: file.size, data: file, thumbnail: await thumbnail(file),
-      cameraPosition: Object.fromEntries(cameraFields.map(key => [key, target[key]])), capturedAt: new Date().toISOString() };
+      cameraPosition: { f1Mm: null, f4Mm: null, f5Mm: null }, capturedAt: new Date().toISOString() };
     target.photoIds.push(photo.id);
     next.photoIndex[photo.id] = { name: photo.name, capturedAt: photo.capturedAt };
     photos.push(photo);
@@ -1154,33 +1277,24 @@ function download(blob, filename, target) {
   return link;
 }
 
+// Exportverlauf je Foto und Zielpfad (Android PhotoExportHistory: neuer Pfad = neuer Export).
+const exportKey = (photoId, path) => JSON.stringify(['android-export', photoId, path]);
+const jsonBytes = value => new TextEncoder().encode(JSON.stringify(value, null, 2));
+
+// Ohne native Brücke: dieselben Ordner und Dateien wie Android, gesammelt in einer ZIP-Datei.
 async function exportIncremental() {
   if (dirty) { notify('Bitte zuerst die Änderungen speichern.',true); return; }
   run(async()=>{
-    const entries=[], pending=[], known=new Set(workspace.exportHistory), nextNames=new Map();
+    const entries=[], pending=[], known=new Set(workspace.exportHistory);
     let skipped=0;
-    const safe=value=>String(value).replace(/[\\/:*?"<>|\x00-\x1f]/g,'_').replace(/^\.+$/,'_').trim().slice(0,160)||'Ohne Name';
-    const trashed=trashedSet();
-    for(const project of workspace.projects.filter(p => p.id !== trashId)){
-      for(const room of project.rooms){
-        const folder=`Ausmass/${safe(project.name)}_${project.id.slice(0,8)}/${safe(room.name)}_${room.id.slice(0,8)}`;
-        for(const id of room.photoIds){
-          if(trashed.has(id))continue;
-          const photo=await getPhoto(db,id), filename=`${id.slice(0,8)}_${safe(photo.name)}`;
-          nextNames.set(id,filename);
-          const key=JSON.stringify([project.id,project.name,room.id,room.name,id,photo.name]);
-          const legacyKey=JSON.stringify([project.id,project.name,room.id,room.name,id]);
-          if (Object.values(photo.cameraPosition ?? {}).some(value => value != null)) {
-            const sidecar = { schemaVersion: 1, photo: filename, roomName: room.name, cameraPosition: photo.cameraPosition };
-            const sidecarName = filename.replace(/\.[^.]+$/, '') + '-kameraposition.json';
-            entries.push([`${folder}/${sidecarName}`,new TextEncoder().encode(JSON.stringify(sidecar,null,2))]);
-          }
-          if(known.has(key) || (known.has(legacyKey) && !photo.renamed)){skipped++;continue;}
-          entries.push([`${folder}/${filename}`,new Uint8Array(await photo.data.arrayBuffer())]);pending.push(key);
-        }
-        entries.push([`${folder}/messdaten.json`,new TextEncoder().encode(JSON.stringify(androidMeasurements(room,nextNames),null,2))]);
-      }
+    const plan=planExport(workspace, photoEntries({}).concat(photoEntries({ trash: true })).map(entry => entry.id));
+    for(const {photoId, path} of plan.originals){
+      const key=exportKey(photoId, path);
+      if(known.has(key)){skipped++;continue;}
+      const photo=await getPhoto(db,photoId);
+      entries.push([path,new Uint8Array(await photo.data.arrayBuffer())]);pending.push(key);
     }
+    for(const [path, value] of plan.files) entries.push([path, jsonBytes(value)]);
     if(!entries.length){notify('Noch keine Daten zum Exportieren vorhanden.');return;}
     const file=makeZip(entries);
     if(backupURL)URL.revokeObjectURL(backupURL);
@@ -1255,7 +1369,7 @@ $('#restore-input').onchange = event => {
     if (!confirm(`Geprüfte Sicherung: ${restored.workspace.projects.length} Projekte, ${rooms.length} Räume, ${restored.photos.length} Bilder.\n\nAlle bisherigen Ausmass-Daten auf diesem Gerät ersetzen? Nicht gespeicherte Änderungen werden verworfen.`)) return;
     workspace = await writeWorkspace(db, restored.workspace, restored.photos, true);
     for (const id of [...thumbs.keys()]) forgetThumb(id);
-    sessionPhotoIds.length = 0; viewer = null; resetCapture(null);
+    sessionPhotoIds.length = 0; viewer = null; sheet = null; resetCapture(null);
     projectId = userProjects()[0]?.id;
     roomId = currentProject()?.rooms[0]?.id;
     page = 'measurements'; editing = false;
