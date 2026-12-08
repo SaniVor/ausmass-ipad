@@ -1,12 +1,12 @@
 import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
   measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace, getPhoto, getPlanData, getNotes, putNotes } from './db.js';
-import { initPlans, openPlans, renderPlansPage, planJobs } from './plans.js';
+import { initPlans, openPlans, openPlanQuick, keepProject, renderPlansPage, planJobs } from './plans.js';
 import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
 import { renderAndroidScreen, CAPTURE_LABELS, galleryCountText, galleryEmptyText } from './android-screens.js';
-import { cameraStatus, takePicture, releasePhoto, directExport } from './theta.js';
+import { cameraStatus, takePicture, releasePhoto, directExport, pickNativeFiles } from './theta.js';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -109,8 +109,21 @@ initPlans({
   getPlanData: id => getPlanData(db, id), getNotes: id => getNotes(db, id), putNotes: notes => putNotes(db, notes),
   isBusy: () => busy, render: () => render(), navigate: next => navigate(next),
   showPage: next => { viewer = null; sheet = null; page = next; render(); window.scrollTo(0, 0); },
-  writeBlob: (path, blob) => writeBlob(path, blob), rememberExports: keys => rememberExports(keys)
+  writeBlob: (path, blob) => writeBlob(path, blob), rememberExports: keys => rememberExportsWhenIdle(keys),
+  pickNativeFiles, notify,
+  // Ein Tipp zurück zur Aufnahmeseite: derselbe Formularstand (auch ungespeicherte Eingaben) bleibt erhalten.
+  openCaptureFor: id => {
+    if (capture.projectId === id) { viewer = null; sheet = null; page = 'captures'; render(); window.scrollTo(0, 0); }
+    else openCapture(id, { parent: 'projects' });
+  }
 });
+
+// Exportverlauf aus Hintergrund-Exporten erst schreiben, wenn keine andere Aktion den Arbeitsbereich ändert.
+async function rememberExportsWhenIdle(keys) {
+  while (busy) await new Promise(resolve => setTimeout(resolve, 250));
+  busy = true;
+  try { await rememberExports(keys); } finally { busy = false; }
+}
 
 function render() {
   viewerHandle?.dispose(); viewerHandle = null;
@@ -867,6 +880,7 @@ function resetCapture(id, { legacyName = null, parent = 'dashboard' } = {}) {
   capture = { projectId: id, legacyName, parent, roomName: legacyName ?? draft.roomName, fields: draft.fields, more: false, status: CAPTURE_READY };
   captureCardStatus.clear(); captureEditing.clear();
   if (id) { projectId = id; roomId = undefined; }
+  keepProject(id); // offenes Plan-Dokument eines anderen Projekts freigeben
 }
 
 function openCapture(id, options = {}) {
@@ -1136,7 +1150,7 @@ function bindCapture(entries, token) {
   };
   // Android: exportParent = ohne Projekt die Herkunft der Aufnahmeseite, mit Projekt die Aufnahmeseite.
   const plansButton = main.querySelector('[data-capture-plans]');
-  if (plansButton) plansButton.onclick = () => { if (!busy && captureProject()) openPlans(captureProject().id, 'captures'); };
+  if (plansButton) plansButton.onclick = () => { if (!busy && captureProject()) openPlanQuick(captureProject().id); };
   main.querySelector('[data-capture-export]').onclick = () => {
     if (busy) return;
     exportParent = captureProject() ? 'captures' : capture.parent;

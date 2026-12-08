@@ -166,6 +166,32 @@ export function releasePhoto(token) {
   try { bridge.postMessage({ cmd: 'release', token }).catch(() => {}); } catch { /* ignorieren */ }
 }
 
+// Natives Dateifenster der Hülle für PDFs (mit Ordnern). null = nicht verfügbar (Browser oder ältere Hülle).
+// Liefert File-Objekte bzw. { name, error } für Dateien, die nicht übernommen werden konnten; [] bei Abbruch.
+export async function pickNativeFiles() {
+  if (!bridge) return null;
+  let reply;
+  try { reply = await bridge.postMessage({ cmd: 'pickFiles' }); }
+  catch (error) {
+    if (/Unbekannter Befehl/.test(String(error?.message ?? error))) return null;
+    throw error instanceof Error ? error : new Error(String(error));
+  }
+  const files = [];
+  for (const entry of Array.isArray(reply?.files) ? reply.files : []) {
+    const name = String(entry?.name || 'Datei');
+    if (typeof entry?.token !== 'string' || !entry.token) { files.push({ name, error: String(entry?.error || 'Die Datei konnte nicht übernommen werden.') }); continue; }
+    try {
+      const response = await fetch('/__file/' + encodeURIComponent(entry.token), { cache: 'no-store' });
+      if (!response.ok) throw new Error('nicht gefunden');
+      const blob = await response.blob();
+      if (blob.size !== Number(entry.size)) throw new Error('unvollständig');
+      files.push(new File([blob], name, { type: 'application/pdf', lastModified: Date.now() }));
+    } catch { files.push({ name, error: 'Die Datei wurde nicht vollständig übertragen.' }); }
+    finally { releasePhoto(entry.token); }
+  }
+  return files;
+}
+
 // Direkter Export in den Dokumente-Ordner der App (nur in der iPad-Hülle).
 export const directExport = bridge ? {
   photo: (token, path) => bridge.postMessage({ cmd: 'exportPhoto', token, path }),

@@ -104,6 +104,7 @@ const hasNotes = notes => !!notes && Object.values(notes.pages ?? {}).some(page 
 const dayDate = value => { const d = new Date(value), two = n => String(n).padStart(2, '0'); return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}`; };
 
 export function openPlans(projectId, parent) {
+  keepProject(projectId);
   list = { projectId, parent, status: '' };
   viewer = null;
   ctx.showPage('plans');
@@ -146,44 +147,97 @@ function setListStatus(text) {
   if (line) { line.textContent = text; line.hidden = !text; }
 }
 
-function pickFiles(projectId) {
+// «PDF hinzufügen»: in der Hülle das native Dateifenster (mit Ordnern), sonst bzw. bei älterer Hülle <input type=file>.
+async function pickFiles(projectId) {
   if (ctx.isBusy()) return;
+  let files;
+  try { files = await ctx.pickNativeFiles(); }
+  catch (error) { console.error(error); setListStatus(error.message || 'Das Dateifenster konnte nicht geöffnet werden.'); return; }
+  if (files === null) { pickWithInput(projectId); return; }
+  if (!files.length) return; // Abbruch im Dateifenster: still
+  collectFiles(projectId, files);
+}
+
+function pickWithInput(projectId) {
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = 'application/pdf,.pdf';
   input.multiple = true;
-  input.onchange = () => addFiles(projectId, [...input.files]);
+  input.onchange = () => { if (input.files.length) collectFiles(projectId, [...input.files]); };
   input.click();
 }
 
-async function addFiles(projectId, files) {
-  const messages = [];
-  for (const file of files) {
-    if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') { messages.push(`«${file.name}» ist kein PDF.`); continue; }
-    if (file.size > MAX_BYTES) { messages.push(`«${file.name}» ist grösser als 60 MB und kann nicht übernommen werden.`); continue; }
-    let bytes, pages;
+const sizeText = bytes => bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1000))} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+
+// Alle gewählten Dateien prüfen und in EINER Sammelliste mit Geschoss je Datei anzeigen.
+async function collectFiles(projectId, files) {
+  const existing = plansOf(projectId), entries = [];
+  for (const [index, file] of files.entries()) {
+    setListStatus(files.length > 1 ? `${index + 1} von ${files.length} wird geprüft …` : `«${file.name}» wird geprüft …`);
+    const entry = { name: file.name, size: file.size || 0, floor: suggestFloor(file.name), error: '', duplicate: false, take: true };
+    entries.push(entry);
+    if (!(file instanceof Blob)) { entry.error = file.error; continue; }
+    if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') { entry.error = 'kein PDF'; continue; }
+    if (file.size > MAX_BYTES) { entry.error = 'grösser als 60 MB'; continue; }
     try {
-      setListStatus(`«${file.name}» wird geprüft …`);
-      bytes = new Uint8Array(await file.arrayBuffer());
-      const doc = await openDocument(bytes);
-      pages = doc.numPages;
+      entry.bytes = new Uint8Array(await file.arrayBuffer());
+      const doc = await openDocument(entry.bytes);
+      entry.pages = doc.numPages;
       await doc.destroy();
     } catch (error) {
-      messages.push(error?.name === 'PasswordException' ? `«${file.name}» ist passwortgeschützt und kann nicht verwendet werden.` : `«${file.name}» ist kein lesbares PDF.`);
+      entry.bytes = null;
+      entry.error = error?.name === 'PasswordException' ? 'passwortgeschützt' : 'kein lesbares PDF';
       continue;
     }
-    const floor = await floorDialog('Geschoss wählen', file.name, suggestFloor(file.name));
-    if (floor === null) { messages.push(`«${file.name}» nicht hinzugefügt.`); continue; }
-    try {
-      await ctx.runAsync(async () => {
-        const next = structuredClone(ctx.getWorkspace()), id = ctx.uid();
-        next.plans.push({ id, projectId, name: file.name.replace(/\.pdf$/i, '').slice(0, 200) || 'Plan', floor, pages, size: bytes.length, addedAt: new Date().toISOString() });
-        await ctx.saveWorkspace(next, { plans: [{ id, data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) }] });
-      });
-      messages.push(`«${file.name}» hinzugefügt.`);
-    } catch (error) { console.error(error); messages.push(`«${file.name}» konnte nicht gespeichert werden.`); }
+    const baseName = file.name.replace(/\.pdf$/i, '');
+    entry.duplicate = existing.some(plan => plan.name === baseName && plan.size === entry.size);
+    entry.take = !entry.duplicate;
   }
-  list.status = messages.join('\n');
+  setListStatus('');
+  collectionDialog(projectId, entries);
+}
+
+function collectionDialog(projectId, entries) {
+  const options = floor => [...FLOORS, ''].map(value => `<option value="${ctx.escape(value)}" ${value === (FLOORS.includes(floor) ? floor : '') ? 'selected' : ''}>${value || 'Anderes Geschoss'}</option>`).join('');
+  const rows = entries.map((entry, index) => `<div class="plan-pick" data-pick="${index}">
+      <div class="plan-pick-head"><strong>${ctx.escape(entry.name)}</strong><span class="help-text">${entry.size ? sizeText(entry.size) : ''}${entry.pages ? ` · ${entry.pages} ${entry.pages === 1 ? 'Seite' : 'Seiten'}` : ''}</span></div>
+      ${entry.error ? `<p class="error" style="margin:4px 0">Wird übersprungen: ${ctx.escape(entry.error)}</p>` : `
+      ${entry.duplicate ? `<label class="assign-row"><input type="checkbox" data-pick-take ${entry.take ? 'checked' : ''}><span>bereits vorhanden – trotzdem erneut anlegen</span></label>` : ''}
+      <div class="plan-pick-floor"><label for="pick-floor-${index}">Geschoss</label><select id="pick-floor-${index}" data-pick-floor>${options(entry.floor)}</select>
+      <input data-pick-other maxlength="60" autocomplete="off" aria-label="Anderes Geschoss" placeholder="Anderes Geschoss" value="${FLOORS.includes(entry.floor) ? '' : ctx.escape(entry.floor)}" ${FLOORS.includes(entry.floor) ? 'hidden' : ''}></div>`}
+    </div>`).join('');
+  const dialog = ctx.appDialog(entries.length === 1 ? 'PDF hinzufügen' : `${entries.length} PDFs hinzufügen`, `<div class="plan-picks">${rows}</div>`, []);
+  dialog.dialog.querySelectorAll('[data-pick]').forEach(row => {
+    const entry = entries[Number(row.dataset.pick)];
+    const select = row.querySelector('[data-pick-floor]'), other = row.querySelector('[data-pick-other]'), take = row.querySelector('[data-pick-take]');
+    if (select) select.onchange = () => { other.hidden = select.value !== ''; entry.floor = select.value || other.value.trim(); };
+    if (other) other.addEventListener('input', () => { entry.floor = other.value.trim(); });
+    if (take) take.onchange = () => { entry.take = take.checked; update(); };
+  });
+  const chosen = () => entries.filter(entry => !entry.error && entry.take && entry.bytes);
+  const update = () => { const button = dialog.find('[data-dialog-button="take"]'); if (button) button.disabled = !chosen().length; };
+  dialog.setButtons([
+    { label: 'Abbrechen', action: () => dialog.close() },
+    { label: 'Alle übernehmen', name: 'take', disabled: !chosen().length, action: () => { dialog.close(); saveCollected(projectId, chosen(), entries); } }
+  ]);
+}
+
+// Alle übernommenen Pläne in einem Schreibvorgang speichern.
+async function saveCollected(projectId, chosen, entries) {
+  setListStatus(chosen.length > 1 ? `${chosen.length} Pläne werden gespeichert …` : 'Plan wird gespeichert …');
+  try {
+    await ctx.runAsync(async () => {
+      const next = structuredClone(ctx.getWorkspace()), blobs = [];
+      for (const entry of chosen) {
+        const id = ctx.uid();
+        next.plans.push({ id, projectId, name: entry.name.replace(/\.pdf$/i, '').slice(0, 200) || 'Plan', floor: entry.floor.trim(), pages: entry.pages, size: entry.bytes.length, addedAt: new Date().toISOString() });
+        blobs.push({ id, data: entry.bytes.buffer.slice(entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.length) });
+      }
+      await ctx.saveWorkspace(next, { plans: blobs });
+    });
+    const skipped = entries.length - chosen.length;
+    list.status = `${chosen.length === 1 ? '1 Plan' : `${chosen.length} Pläne`} hinzugefügt.${skipped ? ` ${skipped} übersprungen.` : ''}`;
+  } catch (error) { console.error(error); list.status = 'Die Pläne konnten nicht gespeichert werden.'; }
   ctx.render();
 }
 
@@ -225,28 +279,66 @@ function deletePlan(planId) {
       const next = structuredClone(ctx.getWorkspace());
       next.plans = next.plans.filter(entry => entry.id !== planId);
       await ctx.saveWorkspace(next, { removePlans: [planId] });
+      if (cached?.planId === planId) keepProject(null);
       dialog.close();
     }).then(() => ctx.render(), error => { console.error(error); dialog.error('Aktion konnte nicht abgeschlossen werden.'); }) }]);
 }
 
 // ---------- Plan-Ansicht mit Notieren ----------
 
+// Zuletzt angesehener Plan je Projekt und Ansicht je Plan (Seite, Vergrösserung, Bildmitte) – klein, im Browser-Speicher.
+const VIEW_KEY = 'ausmass-plan-ansicht';
+function loadViews() {
+  try { const value = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}'); return { last: value.last ?? {}, views: value.views ?? {} }; }
+  catch { return { last: {}, views: {} }; }
+}
+function storeViews(update) {
+  try { const value = loadViews(); update(value); localStorage.setItem(VIEW_KEY, JSON.stringify(value)); } catch { /* unkritisch */ }
+}
+function saveView() {
+  const v = viewer;
+  if (!v?.page || v.s == null || !v.fit) return;
+  const [cx, cy] = toPage(v.stageW / 2, v.stageH / 2);
+  storeViews(value => { value.views[v.plan.id] = { page: v.pageIndex, zoom: v.s / v.fit, cx, cy }; value.last[list.projectId] = v.plan.id; });
+}
+
+// Geöffnetes Dokument im Speicher halten, solange dasselbe Projekt offen ist (schneller Wechsel Plan ↔ Aufnahme).
+let cached = null; // { planId, projectId, doc }
+export function keepProject(projectId) {
+  if (cached && cached.projectId !== projectId) { const doc = cached.doc; cached = null; doc.destroy().catch(() => {}); }
+}
+
+// «Plan» auf der Aufnahmeseite: zuletzt angesehener Plan in der letzten Ansicht; sonst bei genau einem Plan dieser, sonst die Liste.
+export function openPlanQuick(projectId) {
+  keepProject(projectId);
+  const plans = plansOf(projectId), last = loadViews().last[projectId];
+  list = { projectId, parent: 'captures', status: '' };
+  const target = plans.find(plan => plan.id === last) ?? (plans.length === 1 ? plans[0] : null);
+  if (target) openViewer(target.id); else { viewer = null; ctx.showPage('plans'); }
+}
+
 async function openViewer(planId) {
   const plan = plansOf(list.projectId).find(entry => entry.id === planId);
   if (!plan || ctx.isBusy()) return;
   viewer = { plan, doc: null, page: null, pageIndex: 0, pageCount: plan.pages, tool: 'move', color: COLORS[0][0], weight: 1,
     notes: null, history: new Map(), status: '', changed: false, saveTimer: 0, penSeen: false, error: '' };
-  ctx.render();
-  window.scrollTo(0, 0);
+  const v = viewer;
+  ctx.showPage('plans');
   try {
-    const bytes = await ctx.getPlanData(planId);
-    viewer.notes = (await ctx.getNotes(planId)) ?? { id: planId, pages: {}, updatedAt: new Date().toISOString() };
-    viewer.doc = await openDocument(bytes);
-    viewer.pageCount = viewer.doc.numPages;
-    await showPage(0);
+    v.notes = (await ctx.getNotes(planId)) ?? { id: planId, pages: {}, updatedAt: new Date().toISOString() };
+    if (cached?.planId !== planId) {
+      keepProject(null);
+      cached = { planId, projectId: plan.projectId, doc: await openDocument(await ctx.getPlanData(planId)) };
+    }
+    if (viewer !== v) return;
+    v.doc = cached.doc;
+    v.pageCount = v.doc.numPages;
+    const saved = loadViews().views[planId];
+    storeViews(value => { value.last[plan.projectId] = planId; });
+    await showPage(saved && saved.page < v.pageCount ? saved.page : 0, saved);
   } catch (error) {
     console.error(error);
-    if (viewer) { viewer.error = error?.name === 'PasswordException' ? 'Dieses PDF ist passwortgeschützt.' : 'Der Plan konnte nicht geöffnet werden.'; ctx.render(); }
+    if (viewer === v) { v.error = error?.name === 'PasswordException' ? 'Dieses PDF ist passwortgeschützt.' : 'Der Plan konnte nicht geöffnet werden.'; ctx.render(); }
   }
 }
 
@@ -254,7 +346,7 @@ function renderViewer(main) {
   const v = viewer;
   const pressed = (a, b) => `aria-pressed="${a === b}"`;
   main.innerHTML = `<div class="plan-viewer">
-    <div class="viewer-head"><button type="button" class="primary-button" data-plan-back>← Zurück</button><div class="viewer-titles"><strong>${ctx.escape(v.plan.name)}</strong><small>${ctx.escape(v.plan.floor || 'Ohne Geschoss')}</small></div></div>
+    <div class="viewer-head"><div class="plan-switch"><button type="button" class="primary-button" data-plan-back>← Zurück</button><button type="button" class="primary-button" data-plan-capture>Aufnahme</button><button type="button" class="secondary-button" data-plan-list>${ctx.escape(v.plan.floor ? `${v.plan.floor} – ${v.plan.name}` : v.plan.name)}</button></div><div class="viewer-titles"><strong>${ctx.escape(v.plan.name)}</strong><small>${ctx.escape(v.plan.floor || 'Ohne Geschoss')}</small></div></div>
     <div class="plan-toolbar">
       <div class="plan-group" role="group" aria-label="Werkzeug">${[['move', 'Verschieben'], ['pen', 'Stift'], ['text', 'Text'], ['eraser', 'Radierer']].map(([key, label]) => `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)}>${label}</button>`).join('')}</div>
       <div class="plan-group" role="group" aria-label="Farbe">${COLORS.map(([color, label]) => `<button type="button" class="plan-color" data-color="${color}" aria-label="${label}" title="${label}" ${pressed(v.color, color)}><span style="background:${color}"></span></button>`).join('')}</div>
@@ -266,7 +358,9 @@ function renderViewer(main) {
     <p data-plan-status ${v.status ? '' : 'hidden'} style="white-space:pre-line">${ctx.escape(v.status)}</p>
     <p class="error" ${v.error ? '' : 'hidden'}>${ctx.escape(v.error)}</p>
     <div class="plan-stage" data-plan-stage><canvas class="plan-canvas" data-plan-pdf></canvas><canvas class="plan-canvas" data-plan-notes></canvas>${v.page || v.error ? '' : '<p class="plan-loading">Plan wird geladen …</p>'}</div></div>`;
-  main.querySelector('[data-plan-back]').onclick = closeViewer;
+  main.querySelector('[data-plan-back]').onclick = () => leaveViewer('list');
+  main.querySelector('[data-plan-list]').onclick = () => leaveViewer('list');
+  main.querySelector('[data-plan-capture]').onclick = () => leaveViewer('capture');
   main.querySelectorAll('[data-tool]').forEach(button => { button.onclick = () => { v.tool = button.dataset.tool; markToolbar(); }; });
   main.querySelectorAll('[data-color]').forEach(button => { button.onclick = () => { v.color = button.dataset.color; markToolbar(); }; });
   main.querySelectorAll('[data-weight]').forEach(button => { button.onclick = () => { v.weight = Number(button.dataset.weight); markToolbar(); }; });
@@ -308,7 +402,7 @@ function setViewerStatus(text) {
   if (line) { line.textContent = text; line.hidden = !text; }
 }
 
-async function showPage(index) {
+async function showPage(index, restore = null) {
   const v = viewer;
   await flushNotes();
   v.renderTask?.cancel();
@@ -321,6 +415,26 @@ async function showPage(index) {
   if (viewer !== v) return;
   ctx.render();
   fitPage();
+  // Letzte Ansicht wiederherstellen: Vergrösserung relativ zur eingepassten Seite, Bildmitte in Seitenkoordinaten.
+  if (restore && restore.page === index && Number.isFinite(restore.zoom) && Number.isFinite(restore.cx) && Number.isFinite(restore.cy)) {
+    v.s = v.fit * Math.min(80, Math.max(0.5, restore.zoom));
+    const [vx, vy] = v.viewport1.convertToViewportPoint(restore.cx, restore.cy);
+    v.tx = v.stageW / 2 - vx * v.s;
+    v.ty = v.stageH / 2 - vy * v.s;
+    viewChanged(0);
+  }
+  showSnapshot(v);
+}
+
+// Beim Zurückkehren sofort das zuletzt gezeichnete Bild zeigen; neu gezeichnet wird nur, wenn sich die Ansicht unterscheidet.
+function showSnapshot(v) {
+  const snap = cached?.doc === v.doc ? cached.snapshot : null, canvas = document.querySelector('[data-plan-pdf]');
+  if (!snap || !canvas || snap.pageIndex !== v.pageIndex || snap.canvas.width !== canvas.width || snap.canvas.height !== canvas.height) return;
+  canvas.getContext('2d').drawImage(snap.canvas, 0, 0);
+  v.rendered = snap.rendered;
+  applyPdfTransform();
+  const same = Math.abs(v.s / snap.rendered.s - 1) < 1e-6 && Math.abs(v.tx - snap.rendered.tx) < 0.5 && Math.abs(v.ty - snap.rendered.ty) < 0.5;
+  if (same) clearTimeout(v.renderTimer);
 }
 
 const stageElement = () => document.querySelector('[data-plan-stage]');
@@ -358,6 +472,8 @@ function viewChanged(delay = 140) {
   applyPdfTransform();
   drawNotes();
   scheduleRender(delay);
+  clearTimeout(viewer.viewTimer);
+  viewer.viewTimer = setTimeout(saveView, 400);
 }
 
 function applyPdfTransform() {
@@ -697,24 +813,51 @@ function editText(item) {
   });
 }
 
-async function closeViewer() {
+// Plan-Ansicht verlassen: zur Liste oder mit einem Tipp zur Aufnahmeseite. Notizen werden vorher sicher gespeichert,
+// das Dokument bleibt für den schnellen Rückweg im Speicher, der automatische Export läuft danach im Hintergrund.
+async function leaveViewer(target) {
   const v = viewer;
-  if (!v) return;
+  if (!v || v.leaving) return;
+  v.leaving = true;
   clearTimeout(v.renderTimer);
+  clearTimeout(v.viewTimer);
   v.renderTask?.cancel();
+  saveView();
+  const pdfCanvas = document.querySelector('[data-plan-pdf]');
+  if (cached?.doc === v.doc && v.rendered && pdfCanvas?.width) cached.snapshot = { canvas: pdfCanvas, pageIndex: v.pageIndex, rendered: v.rendered };
   await flushNotes();
-  // Nach Änderungen automatisch exportieren (nur mit der iPad-Hülle, wie bei den Fotos).
-  if (v.changed && ctx.directExport) {
-    // Unverändertes Original nicht erneut schreiben; das notierte PDF hat mit den Notizen einen neuen Verlaufsschlüssel.
-    try { await exportPlan(v.plan.id); } catch (error) { console.error(error); }
-  }
-  try { await v.doc?.destroy(); } catch { /* ignorieren */ }
-  viewer = null;
-  ctx.render();
-  window.scrollTo(0, 0);
+  if (viewer === v) viewer = null;
+  if (target === 'capture') ctx.openCaptureFor(list.projectId);
+  else { ctx.render(); window.scrollTo(0, 0); }
+  // Nach Änderungen automatisch exportieren (nur mit der iPad-Hülle, wie bei den Fotos); Fehler später melden.
+  if (v.changed && ctx.directExport) pendingExports.set(v.plan.id, v.plan.name);
+  scheduleExports();
 }
 
-addEventListener('pagehide', () => { if (viewer?.notes) ctx.putNotes(structuredClone(viewer.notes)).catch(() => {}); });
+// Hintergrund-Export erst, wenn die Plan-Ansicht eine Weile zu ist: so bremst er den schnellen Hin- und Herwechsel nicht.
+const pendingExports = new Map(); // planId → Name
+let exportTimer = 0, exporting = false;
+function scheduleExports() {
+  clearTimeout(exportTimer);
+  if (pendingExports.size && !viewer) exportTimer = setTimeout(runExports, 2500);
+}
+async function runExports() {
+  if (viewer || exporting) { scheduleExports(); return; }
+  exporting = true;
+  try {
+    for (const [planId, name] of [...pendingExports]) {
+      if (viewer) break;
+      pendingExports.delete(planId);
+      if (!(ctx.getWorkspace().plans ?? []).some(plan => plan.id === planId)) continue;
+      try {
+        const { failure } = await exportPlan(planId);
+        if (failure) ctx.notify(`Plan «${name}»: ${failure}`, true);
+      } catch (error) { console.error(error); ctx.notify(`Plan «${name}» konnte nicht exportiert werden.`, true); }
+    }
+  } finally { exporting = false; scheduleExports(); }
+}
+
+addEventListener('pagehide', () => { saveView(); if (viewer?.notes) ctx.putNotes(structuredClone(viewer.notes)).catch(() => {}); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && viewer?.notes) flushNotes(); });
 
 // ---------- Export ----------
