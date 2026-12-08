@@ -5,8 +5,12 @@ const WORKER_URL = new URL('./lib/pdfjs-4.10.38/pdf.worker.min.mjs', import.meta
 const PDFLIB_URL = new URL('./lib/pdf-lib-1.17.1/pdf-lib.esm.min.js', import.meta.url).href;
 const MAX_BYTES = 60 * 1024 * 1024;
 const FLOORS = ['UG', 'EG', '1. OG', '2. OG', '3. OG', '4. OG', 'DG'];
-const COLORS = [['#d32f2f', 'Rot'], ['#1565c0', 'Blau'], ['#000000', 'Schwarz'], ['#2e7d32', 'Grün']];
-const WEIGHTS = [['dünn', 1, 8], ['mittel', 2, 12], ['dick', 4, 18]];
+// Farbkreise im Fenster «Stift»/«Text» und Zusatzfarben hinter dem mehrfarbigen Kreis.
+const COLORS = [['#000000', 'Schwarz'], ['#d32f2f', 'Rot'], ['#2e7d32', 'Grün'], ['#1565c0', 'Blau'], ['#7b1fa2', 'Violett']];
+const MORE_COLORS = [['#ef6c00', 'Orange'], ['#f9a825', 'Gelb'], ['#d81b60', 'Magenta'], ['#00897b', 'Türkis'], ['#039be5', 'Hellblau'], ['#6d4c41', 'Braun'],
+  ['#757575', 'Grau'], ['#b0bec5', 'Hellgrau'], ['#8e0000', 'Dunkelrot'], ['#1b5e20', 'Dunkelgrün'], ['#0d47a1', 'Dunkelblau'], ['#ffffff', 'Weiss']];
+// Stärke bzw. Schriftgrösse in PDF-Punkten (wie im exportierten PDF). Bisherige Stufen: dünn/mittel/dick = 1/2/4 pt bzw. Text 8/12/18 pt.
+const RANGES = { pen: { min: 0.5, max: 10, step: 0.5, fallback: 2 }, text: { min: 6, max: 48, step: 1, fallback: 12 } };
 
 let ctx = null;
 export function initPlans(context) { ctx = context; }
@@ -112,6 +116,7 @@ export function openPlans(projectId, parent) {
 
 export function renderPlansPage(main) {
   if (viewer) { renderViewer(main); return; }
+  closePanel();
   const project = ctx.getWorkspace().projects.find(entry => entry.id === list.projectId);
   if (!project) { ctx.navigate('projects'); return; }
   const plans = plansOf(project.id);
@@ -388,7 +393,7 @@ export function openPlanQuick(projectId) {
 async function openViewer(planId) {
   const plan = plansOf(list.projectId).find(entry => entry.id === planId);
   if (!plan || ctx.isBusy()) return;
-  viewer = { plan, doc: null, page: null, pageIndex: 0, pageCount: plan.pages, tool: 'move', color: COLORS[0][0], weight: 1,
+  viewer = { plan, doc: null, page: null, pageIndex: 0, pageCount: plan.pages, tool: 'move',
     notes: null, history: new Map(), status: '', changed: false, saveTimer: 0, penSeen: false, error: '' };
   const v = viewer;
   ctx.showPage('plans');
@@ -411,14 +416,15 @@ async function openViewer(planId) {
 }
 
 function renderViewer(main) {
+  closePanel();
   const v = viewer;
   const pressed = (a, b) => `aria-pressed="${a === b}"`;
   main.innerHTML = `<div class="plan-viewer">
     <div class="viewer-head"><div class="plan-switch"><button type="button" class="primary-button" data-plan-back>← Zurück</button><button type="button" class="primary-button" data-plan-capture>Aufnahme</button><button type="button" class="secondary-button" data-plan-list>${ctx.escape(v.plan.floor ? `${v.plan.floor} – ${v.plan.name}` : v.plan.name)}</button></div><div class="viewer-titles"><strong>${ctx.escape(v.plan.name)}</strong><small>${ctx.escape(v.plan.floor || 'Ohne Geschoss')}</small></div></div>
     <div class="plan-toolbar">
-      <div class="plan-group" role="group" aria-label="Werkzeug">${[['move', 'Verschieben'], ['pen', 'Stift'], ['text', 'Text'], ['eraser', 'Radierer']].map(([key, label]) => `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)}>${label}</button>`).join('')}</div>
-      <div class="plan-group" role="group" aria-label="Farbe">${COLORS.map(([color, label]) => `<button type="button" class="plan-color" data-color="${color}" aria-label="${label}" title="${label}" ${pressed(v.color, color)}><span style="background:${color}"></span></button>`).join('')}</div>
-      <div class="plan-group" role="group" aria-label="Strichstärke">${WEIGHTS.map(([label], index) => `<button type="button" class="plan-tool" data-weight="${index}" ${pressed(v.weight, index)}>${label}</button>`).join('')}</div>
+      <div class="plan-group" role="group" aria-label="Werkzeug">${[['move', 'Verschieben'], ['pen', 'Stift'], ['text', 'Text'], ['eraser', 'Radierer']].map(([key, label]) => toolStyle[key]
+        ? `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)} aria-haspopup="dialog" aria-expanded="false">${label}<span class="plan-tool-dot" data-tool-dot style="background:${toolStyle[key].color}"></span></button>`
+        : `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)}>${label}</button>`).join('')}</div>
       <div class="plan-group"><button type="button" class="plan-tool" data-undo>Rückgängig</button><button type="button" class="plan-tool" data-redo>Wiederholen</button></div>
       ${v.pageCount > 1 ? `<div class="plan-group"><button type="button" class="plan-tool" data-page-prev aria-label="Vorherige Seite">‹</button><span class="plan-page" data-page-label>Seite ${v.pageIndex + 1} / ${v.pageCount}</span><button type="button" class="plan-tool" data-page-next aria-label="Nächste Seite">›</button></div>` : ''}
       <button type="button" class="secondary-button" data-plan-export>Exportieren</button>
@@ -429,9 +435,21 @@ function renderViewer(main) {
   main.querySelector('[data-plan-back]').onclick = () => leaveViewer('list');
   main.querySelector('[data-plan-list]').onclick = () => leaveViewer('list');
   main.querySelector('[data-plan-capture]').onclick = () => leaveViewer('capture');
-  main.querySelectorAll('[data-tool]').forEach(button => { button.onclick = () => { v.tool = button.dataset.tool; markToolbar(); }; });
-  main.querySelectorAll('[data-color]').forEach(button => { button.onclick = () => { v.color = button.dataset.color; markToolbar(); }; });
-  main.querySelectorAll('[data-weight]').forEach(button => { button.onclick = () => { v.weight = Number(button.dataset.weight); markToolbar(); }; });
+  // Stift/Text: erster Tipp wählt das Werkzeug, zweiter Tipp (oder Tipp auf den Farbpunkt) öffnet bzw. schliesst das Fenster.
+  main.querySelectorAll('[data-tool]').forEach(button => {
+    button.onclick = event => {
+      const key = button.dataset.tool;
+      if (toolStyle[key] && (v.tool === key || event.target.closest('[data-tool-dot]'))) {
+        v.tool = key;
+        markToolbar();
+        if (panel?.tool === key) closePanel(); else openPanel(key, button);
+        return;
+      }
+      closePanel();
+      v.tool = key;
+      markToolbar();
+    };
+  });
   main.querySelector('[data-undo]').onclick = () => undoRedo('undo');
   main.querySelector('[data-redo]').onclick = () => undoRedo('redo');
   const prev = main.querySelector('[data-page-prev]'), next = main.querySelector('[data-page-next]');
@@ -453,8 +471,7 @@ addEventListener('resize', () => {
 function markToolbar() {
   const v = viewer;
   document.querySelectorAll('[data-tool]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tool === v.tool)));
-  document.querySelectorAll('[data-color]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.color === v.color)));
-  document.querySelectorAll('[data-weight]').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.weight) === v.weight)));
+  document.querySelectorAll('[data-tool]').forEach(b => { const dot = b.querySelector('[data-tool-dot]'); if (dot) dot.style.background = toolStyle[b.dataset.tool].color; });
   const h = history();
   const undo = document.querySelector('[data-undo]'), redo = document.querySelector('[data-redo]');
   if (undo) undo.disabled = !h.undo.length;
@@ -600,8 +617,145 @@ function history(index = viewer?.pageIndex ?? 0) {
   if (!viewer.history.has(index)) viewer.history.set(index, { undo: [], redo: [] });
   return viewer.history.get(index);
 }
-const strokeWidth = () => WEIGHTS[viewer.weight][1] * viewer.base;
-const textSize = () => WEIGHTS[viewer.weight][2] * viewer.base;
+// ---------- Fenster «Stift» / «Text»: Farbe und Stärke bzw. Grösse je Werkzeug (lokal gemerkt) ----------
+
+const STYLE_KEY = 'ausmass-plan-werkzeug';
+const hexColor = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+const snapSize = (value, range) => Math.min(range.max, Math.max(range.min, Math.round(value / range.step) * range.step));
+function loadStyle() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(STYLE_KEY) || 'null'); } catch { saved = null; }
+  const style = tool => {
+    const size = Number(saved?.[tool]?.size);
+    return { color: hexColor(saved?.[tool]?.color) ?? '#d32f2f', size: Number.isFinite(size) ? snapSize(size, RANGES[tool]) : RANGES[tool].fallback };
+  };
+  return { pen: style('pen'), text: style('text') };
+}
+function storeStyle() {
+  try { localStorage.setItem(STYLE_KEY, JSON.stringify(toolStyle)); } catch { /* unkritisch */ }
+}
+let toolStyle = loadStyle();
+const ptText = value => `${String(value).replace('.', ',')} pt`;
+
+let panel = null; // { tool, element, anchor, more, listeners }
+function closePanel() {
+  if (!panel) return;
+  const { element, anchor, outside, place } = panel;
+  panel = null;
+  element.remove();
+  anchor.setAttribute('aria-expanded', 'false');
+  removeEventListener('pointerdown', outside, true);
+  removeEventListener('resize', place);
+  removeEventListener('scroll', place, true);
+}
+
+function openPanel(tool, anchor) {
+  closePanel();
+  const element = document.createElement('div');
+  element.className = 'plan-panel';
+  element.setAttribute('role', 'dialog');
+  const title = tool === 'pen' ? 'Stift' : 'Text';
+  element.setAttribute('aria-label', title);
+  const isBasic = color => COLORS.some(([value]) => value === color);
+  const swatch = ([color, label], attr = 'data-swatch') => `<button type="button" class="plan-swatch" ${attr}="${color}" aria-label="${label}" title="${label}"><span style="background:${color}"></span></button>`;
+  element.innerHTML = `<div class="plan-panel-title">${title}</div>
+    <div class="plan-panel-label">Farbe</div>
+    <div class="plan-swatches">${COLORS.map(entry => swatch(entry)).join('')}<button type="button" class="plan-swatch" data-swatch-more aria-label="Eigene Farbe" title="Eigene Farbe" aria-expanded="false"><span class="plan-swatch-rainbow"><i data-custom-dot></i></span></button></div>
+    <div class="plan-more" data-more hidden><div class="plan-swatches">${MORE_COLORS.map(entry => swatch(entry)).join('')}</div>
+      <label class="plan-custom"><input type="color" data-custom-color><span>Eigene Farbe wählen …</span></label></div>
+    <div class="plan-panel-label">${tool === 'pen' ? 'Stärke' : 'Grösse'}</div>
+    <div class="plan-size"><span class="plan-size-preview" data-size-preview></span>
+      <div class="plan-slider" data-slider role="slider" tabindex="0" aria-label="${tool === 'pen' ? 'Stärke' : 'Grösse'}" aria-valuemin="${RANGES[tool].min}" aria-valuemax="${RANGES[tool].max}">
+        <div class="plan-slider-track"><div class="plan-slider-fill" data-slider-fill></div></div><div class="plan-slider-thumb" data-slider-thumb></div></div>
+      <span class="plan-size-value" data-size-value></span></div>`;
+  document.body.append(element);
+  const style = toolStyle[tool], range = RANGES[tool];
+  const find = selector => element.querySelector(selector);
+
+  const update = () => {
+    element.querySelectorAll('[data-swatch]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.swatch === style.color)));
+    const more = find('[data-swatch-more]');
+    more.setAttribute('aria-pressed', String(!isBasic(style.color)));
+    more.setAttribute('aria-expanded', String(panel?.more ?? false));
+    find('[data-custom-dot]').style.background = isBasic(style.color) ? 'transparent' : style.color;
+    find('[data-more]').hidden = !panel?.more;
+    find('[data-custom-color]').value = style.color;
+    const share = (style.size - range.min) / (range.max - range.min);
+    find('[data-slider-fill]').style.width = `${share * 100}%`;
+    find('[data-slider-thumb]').style.left = `calc(14px + (100% - 28px) * ${share})`;
+    const slider = find('[data-slider]');
+    slider.setAttribute('aria-valuenow', String(style.size));
+    slider.setAttribute('aria-valuetext', ptText(style.size));
+    find('[data-size-value]').textContent = ptText(style.size);
+    const preview = find('[data-size-preview]');
+    if (tool === 'pen') {
+      const diameter = Math.max(2, Math.min(24, style.size * 2.4));
+      preview.textContent = '';
+      preview.style.cssText = `width:${diameter}px;min-width:${diameter}px;height:${diameter}px;margin:0 ${(24 - diameter) / 2}px;border-radius:50%;background:${style.color}`;
+    } else {
+      preview.textContent = 'Aa';
+      preview.style.cssText = `color:${style.color};font-size:${Math.round(10 + (style.size - range.min) / (range.max - range.min) * 22)}px`;
+    }
+    markToolbar();
+  };
+  const setColor = color => { const value = hexColor(color); if (!value) return; style.color = value; storeStyle(); update(); };
+  const setSize = value => { const next = snapSize(value, range); if (next === style.size) return; style.size = next; storeStyle(); update(); };
+
+  element.querySelectorAll('[data-swatch]').forEach(button => { button.onclick = () => setColor(button.dataset.swatch); });
+  find('[data-swatch-more]').onclick = () => { panel.more = !panel.more; update(); place(); };
+  find('[data-custom-color]').addEventListener('input', event => setColor(event.target.value));
+  find('[data-custom-color]').addEventListener('change', event => setColor(event.target.value));
+
+  // Eigener Regler mit Zeigerereignissen: Tipp auf die Bahn springt, Ziehen mit Finger oder Stift, grosser Griff.
+  const slider = find('[data-slider]');
+  let dragging = null;
+  const fromX = clientX => {
+    const rect = slider.getBoundingClientRect();
+    const share = Math.min(1, Math.max(0, (clientX - rect.left - 14) / Math.max(1, rect.width - 28)));
+    setSize(range.min + share * (range.max - range.min));
+  };
+  slider.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    dragging = event.pointerId;
+    try { slider.setPointerCapture(event.pointerId); } catch { /* ohne Erfassung weiter */ }
+    fromX(event.clientX);
+  });
+  slider.addEventListener('pointermove', event => { if (dragging === event.pointerId) fromX(event.clientX); });
+  const stop = event => { if (dragging === event.pointerId) dragging = null; };
+  slider.addEventListener('pointerup', stop);
+  slider.addEventListener('pointercancel', stop);
+  slider.addEventListener('keydown', event => {
+    const steps = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 };
+    if (event.key in steps) { event.preventDefault(); setSize(style.size + steps[event.key] * range.step); }
+    else if (event.key === 'Home') { event.preventDefault(); setSize(range.min); }
+    else if (event.key === 'End') { event.preventDefault(); setSize(range.max); }
+  });
+
+  // Unter dem Werkzeug-Knopf, immer ganz im Bild (Hoch- und Querformat).
+  const place = () => {
+    if (!panel) return;
+    if (!anchor.isConnected) { closePanel(); return; }
+    const margin = 8, rect = anchor.getBoundingClientRect();
+    const width = Math.min(340, window.innerWidth - 2 * margin);
+    element.style.width = `${width}px`;
+    element.style.left = `${Math.round(Math.min(Math.max(margin, rect.left + rect.width / 2 - width / 2), window.innerWidth - width - margin))}px`;
+    const top = Math.round(rect.bottom + 8);
+    element.style.top = `${top}px`;
+    element.style.maxHeight = `${Math.max(200, window.innerHeight - top - margin)}px`;
+  };
+  // Tipp ausserhalb (auch der Beginn eines Strichs) schliesst das Fenster; der Tipp selbst wirkt normal weiter.
+  const outside = event => { if (panel && !element.contains(event.target) && !anchor.contains(event.target)) closePanel(); };
+  panel = { tool, element, anchor, more: !isBasic(style.color), outside, place };
+  anchor.setAttribute('aria-expanded', 'true');
+  addEventListener('pointerdown', outside, true);
+  addEventListener('resize', place);
+  addEventListener('scroll', place, true);
+  update();
+  place();
+}
+
+const strokeWidth = () => toolStyle.pen.size;
+const textSize = () => toolStyle.text.size;
 const font = px => `${px}px Helvetica, Arial, sans-serif`;
 
 function drawNotes(extra = null) {
@@ -726,7 +880,7 @@ function bindStage(stage) {
     const palm = v.penSeen && event.pointerType === 'touch';
     if (v.tool === 'move' || palm) { gesture = { kind: 'pan', start: point, tx0: v.tx, ty0: v.ty }; return; }
     if (v.tool === 'pen') {
-      gesture = { kind: 'draw', stroke: { id: ctx.uid(), color: v.color, width: strokeWidth(), points: [...toPage(...point)] }, last: point };
+      gesture = { kind: 'draw', stroke: { id: ctx.uid(), color: toolStyle.pen.color, width: strokeWidth(), points: [...toPage(...point)] }, last: point };
       drawNotes(gesture.stroke);
     } else if (v.tool === 'eraser') {
       gesture = { kind: 'erase', entries: [] };
@@ -862,7 +1016,7 @@ function textDialog(title, value, onSave, onDelete = null) {
 
 function newText(x, y) {
   textDialog('Text setzen', '', text => {
-    const item = { id: ctx.uid(), x, y, text, color: viewer.color, size: textSize() };
+    const item = { id: ctx.uid(), x, y, text, color: toolStyle.text.color, size: textSize() };
     pageNotes().texts.push(item);
     record({ kind: 'add', list: 'texts', item });
   });
@@ -887,6 +1041,7 @@ async function leaveViewer(target) {
   const v = viewer;
   if (!v || v.leaving) return;
   v.leaving = true;
+  closePanel();
   clearTimeout(v.renderTimer);
   clearTimeout(v.viewTimer);
   v.renderTask?.cancel();

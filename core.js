@@ -1,7 +1,7 @@
 export const SCHEMA = 3;
 // Fassung: Datum des Baus · Cache-Nummer. Bei JEDER Änderung zusammen mit CACHE in sw.js hochzählen
 // (Nummer = Nummer in 'ausmass-shell-vNN', Datum = Tag der Änderung).
-export const BUILD = '08.12.2026 · 23';
+export const BUILD = '08.12.2026 · 24';
 export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {}, plans: [] });
 export const uid = () => crypto.randomUUID();
 
