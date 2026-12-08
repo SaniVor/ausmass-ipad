@@ -10,7 +10,7 @@ const COLORS = [['#000000', 'Schwarz'], ['#d32f2f', 'Rot'], ['#2e7d32', 'Grün']
 const MORE_COLORS = [['#ef6c00', 'Orange'], ['#f9a825', 'Gelb'], ['#d81b60', 'Magenta'], ['#00897b', 'Türkis'], ['#039be5', 'Hellblau'], ['#6d4c41', 'Braun'],
   ['#757575', 'Grau'], ['#b0bec5', 'Hellgrau'], ['#8e0000', 'Dunkelrot'], ['#1b5e20', 'Dunkelgrün'], ['#0d47a1', 'Dunkelblau'], ['#ffffff', 'Weiss']];
 // Stärke bzw. Schriftgrösse in PDF-Punkten (wie im exportierten PDF). Bisherige Stufen: dünn/mittel/dick = 1/2/4 pt bzw. Text 8/12/18 pt.
-const RANGES = { pen: { min: 0.5, max: 10, step: 0.5, fallback: 2 }, text: { min: 6, max: 48, step: 1, fallback: 12 } };
+const RANGES = { pen: { min: 0.5, max: 5, step: 0.5, fallback: 2 }, text: { min: 6, max: 48, step: 1, fallback: 12 } };
 
 let ctx = null;
 export function initPlans(context) { ctx = context; }
@@ -689,7 +689,7 @@ function openPanel(tool, anchor) {
     find('[data-size-value]').textContent = ptText(style.size);
     const preview = find('[data-size-preview]');
     if (tool === 'pen') {
-      const diameter = Math.max(2, Math.min(24, style.size * 2.4));
+      const diameter = Math.max(2, Math.min(24, style.size * 4.8));
       preview.textContent = '';
       preview.style.cssText = `width:${diameter}px;min-width:${diameter}px;height:${diameter}px;margin:0 ${(24 - diameter) / 2}px;border-radius:50%;background:${style.color}`;
     } else {
