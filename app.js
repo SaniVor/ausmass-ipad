@@ -1,6 +1,7 @@
 import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
-  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT } from './core.js';
-import { openDatabase, loadWorkspace, writeWorkspace, getPhoto } from './db.js';
+  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths } from './core.js';
+import { openDatabase, loadWorkspace, writeWorkspace, getPhoto, getPlanData, getNotes, putNotes } from './db.js';
+import { initPlans, openPlans, renderPlansPage, planJobs } from './plans.js';
 import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
@@ -87,9 +88,34 @@ function navigate(next) {
   dirty=false; editing=false; selection.clear(); viewer = null; sheet = null; page=next; render(); window.scrollTo(0,0);
 }
 
+// PDF-Pläne (iPad-Zusatz): eigene Seite 'plans' mit Liste und Plan-Ansicht, siehe plans.js.
+function runAsync(action) {
+  return new Promise((resolve, reject) => {
+    if (busy) { reject(new Error('Bitte warten, eine andere Aktion läuft noch.')); return; }
+    run(async () => { try { resolve(await action()); } catch (error) { reject(error); } });
+  });
+}
+
+async function shareFiles(files) {
+  if (!files.length) return;
+  if (navigator.canShare?.({ files })) { await navigator.share({ files }); return; }
+  for (const file of files) download(file, file.name);
+}
+
+initPlans({
+  escape, appDialog, uid, directExport, shareFiles, planExportPaths, runAsync,
+  getWorkspace: () => workspace,
+  saveWorkspace: async (next, extra = {}) => { workspace = await writeWorkspace(db, next, [], false, [], extra); },
+  getPlanData: id => getPlanData(db, id), getNotes: id => getNotes(db, id), putNotes: notes => putNotes(db, notes),
+  isBusy: () => busy, render: () => render(), navigate: next => navigate(next),
+  showPage: next => { viewer = null; sheet = null; page = next; render(); window.scrollTo(0, 0); },
+  writeBlob: (path, blob) => writeBlob(path, blob), rememberExports: keys => rememberExports(keys)
+});
+
 function render() {
   viewerHandle?.dispose(); viewerHandle = null;
   photoURLs.forEach(URL.revokeObjectURL); photoURLs=[];
+  if (page === 'plans') { ++loadingPhotos; renderPlansPage($('#main')); return; }
   const token=++loadingPhotos, room=currentRoom();
   const views = buildViews(room);
   const entries = page === 'captures' && !views.viewer && !views.sheet ? captureEntries() : [];
@@ -741,7 +767,8 @@ function holdToOpen(element, action) {
 function projectMenu(id) {
   const project = userProjects().find(entry => entry.id === id);
   if (!project || busy) return;
-  const dialog = appDialog(project.name, '<div class="dialog-options"><button type="button" class="text-button" data-option="edit">Projekt bearbeiten</button><button type="button" class="text-button" data-option="add">Fotos hinzufügen</button><button type="button" class="text-button" data-option="delete">Projekt löschen</button></div>', [closeButton('Schliessen')]);
+  const dialog = appDialog(project.name, '<div class="dialog-options"><button type="button" class="text-button" data-option="edit">Projekt bearbeiten</button><button type="button" class="text-button" data-option="add">Fotos hinzufügen</button><button type="button" class="text-button" data-option="plans">Pläne (PDF)</button><button type="button" class="text-button" data-option="delete">Projekt löschen</button></div>', [closeButton('Schliessen')]);
+  dialog.find('[data-option="plans"]').onclick = () => { dialog.close(); openPlans(id, 'projects'); };
   dialog.find('[data-option="edit"]').onclick = () => { dialog.close(); projectBeingEdited = id; openName('rename-project'); };
   dialog.find('[data-option="add"]').onclick = () => { dialog.close(); assignDialog({ presetProjectId: id }); };
   dialog.find('[data-option="delete"]').onclick = () => { dialog.close(); deleteProject(id); };
@@ -1108,6 +1135,8 @@ function bindCapture(entries, token) {
     openGallery(project ? 'captures' : capture.parent, project?.id ?? null);
   };
   // Android: exportParent = ohne Projekt die Herkunft der Aufnahmeseite, mit Projekt die Aufnahmeseite.
+  const plansButton = main.querySelector('[data-capture-plans]');
+  if (plansButton) plansButton.onclick = () => { if (!busy && captureProject()) openPlans(captureProject().id, 'captures'); };
   main.querySelector('[data-capture-export]').onclick = () => {
     if (busy) return;
     exportParent = captureProject() ? 'captures' : capture.parent;
@@ -1160,7 +1189,10 @@ function deleteProject(id) {
   if (busy || !leaveEditor()) return;
   const project = userProjects().find(p => p.id === id);
   if (!project) return;
-  const dialog = appDialog('Projekt löschen?', `<p>«${escape(project.name)}» wird entfernt. Die Fotos und Messdaten bleiben unter «Bisherige Räume» erhalten.</p>`, [closeButton('Abbrechen'), {
+  // iPad-Zusatz: Die PDF-Pläne des Projekts werden mitgelöscht (im Dialog erwähnt).
+  const planIds = (workspace.plans ?? []).filter(plan => plan.projectId === id).map(plan => plan.id);
+  const planNote = planIds.length ? ` ${planIds.length === 1 ? 'Der PDF-Plan dieses Projekts wird' : `Die ${planIds.length} PDF-Pläne dieses Projekts werden`} mit allen Notizen gelöscht.` : '';
+  const dialog = appDialog('Projekt löschen?', `<p>«${escape(project.name)}» wird entfernt. Die Fotos und Messdaten bleiben unter «Bisherige Räume» erhalten.${planNote}</p>`, [closeButton('Abbrechen'), {
     label: 'Projekt löschen',
     action: () => run(async () => {
       try {
@@ -1169,7 +1201,8 @@ function deleteProject(id) {
         const withPhotos = removed.rooms.filter(room => room.photoIds.length);
         if (withPhotos.length) systemProject(next, detachedId).rooms.push(...withPhotos);
         next.projects = next.projects.filter(p => p.id !== id);
-        workspace = await writeWorkspace(db, next);
+        next.plans = next.plans.filter(plan => plan.projectId !== id);
+        workspace = await writeWorkspace(db, next, [], false, [], { removePlans: planIds });
         if (projectId === id) { projectId = userProjects()[0]?.id; roomId = currentProject()?.rooms[0]?.id; }
         if (capture.projectId === id) resetCapture(null);
         dialog.close();
@@ -1290,7 +1323,16 @@ function exportDirect() {
     for (const [path, value] of plan.files) {
       try { await writeJson(path, value); } catch (error) { console.error(error); failed++; }
     }
-    try { await rememberExports(pending, currentExportKeys(plan)); } catch (error) { console.error(error); failed++; }
+    // PDF-Pläne (iPad-Zusatz): Original und – mit Notizen – das notierte PDF, nur wenn neu oder geändert.
+    const jobs = await planJobs();
+    for (const job of jobs) {
+      if (known.has(job.key)) continue;
+      try { await writeBlob(job.path, new Blob([await job.bytes()], { type: 'application/pdf' })); pending.push(job.key); }
+      catch (error) { console.error(error); failed++; }
+    }
+    const current = currentExportKeys(plan);
+    for (const job of jobs) current.add(job.key);
+    try { await rememberExports(pending, current); } catch (error) { console.error(error); failed++; }
     exportStatus = `Export abgeschlossen: ${exported} Bilder neu · ${skipped} bereits exportiert · ${failed} Fehler`;
     diagnose(exportStatus);
   }).then(render);
@@ -1317,15 +1359,22 @@ async function exportIncremental() {
       entries.push([path,new Uint8Array(await photo.data.arrayBuffer())]);pending.push(key);
     }
     for(const [path, value] of plan.files) entries.push([path, jsonBytes(value)]);
+    const jobs=await planJobs(), current=currentExportKeys(plan), planMessages=[];
+    for(const job of jobs){
+      current.add(job.key);
+      if(known.has(job.key))continue;
+      try{entries.push([job.path,new Uint8Array(await job.bytes())]);pending.push(job.key);}
+      catch(error){console.error(error);planMessages.push(error.message);}
+    }
     if(!entries.length){notify('Noch keine Daten zum Exportieren vorhanden.');return;}
     const file=makeZip(entries);
     if(backupURL)URL.revokeObjectURL(backupURL);
     download(file,`Ausmass-Export-${new Date().toISOString().slice(0,10)}.zip`,$('#export-result'));
-    $('#export-summary').textContent=`${pending.length} Bilder neu · ${skipped} bereits exportiert · aktuelle Messdaten enthalten.`;
+    $('#export-summary').textContent=`${pending.filter(key=>key.startsWith('["android-export"')).length} Bilder neu · ${skipped} bereits exportiert · aktuelle Messdaten enthalten.${planMessages.length?' '+planMessages[0]:''}`;
     if(pending.length){
       const mark=document.createElement('button');mark.className='primary-button';mark.textContent='ZIP gespeichert – Export merken';
       mark.onclick=()=>run(async()=>{
-        const next=structuredClone(workspace), current=currentExportKeys(plan);next.exportHistory=[...new Set([...next.exportHistory.filter(key=>current.has(key)),...pending])];
+        const next=structuredClone(workspace);next.exportHistory=[...new Set([...next.exportHistory.filter(key=>current.has(key)),...pending])];
         workspace=await writeWorkspace(db,next);mark.remove();
         $('#export-summary').textContent=`Export bestätigt. ${pending.length} Bilder werden beim nächsten Export übersprungen.`;
       });
@@ -1360,6 +1409,12 @@ $('#export-backup').onclick = () => {
         entries.push([`photos/${id}`, new Uint8Array(await photo.data.arrayBuffer())]);
       }
     }
+    // PDF-Pläne und Notizen mitsichern.
+    for (const plan of next.plans ?? []) {
+      entries.push([`plans/${plan.id}`, await getPlanData(db, plan.id)]);
+      const notes = await getNotes(db, plan.id);
+      if (notes) entries.push([`notes/${plan.id}`, new TextEncoder().encode(JSON.stringify(notes))]);
+    }
     entries.unshift(['workspace.json', new TextEncoder().encode(JSON.stringify({ application: 'Ausmass Web', version: 1, workspace: next, photos }))]);
     const file = new File([makeZip(entries)], `Ausmass-Sicherung-${new Date().toISOString().slice(0, 10)}.zip`, { type: 'application/zip' });
     if (backupURL) URL.revokeObjectURL(backupURL);
@@ -1388,8 +1443,9 @@ $('#restore-input').onchange = event => {
     const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(files.get('workspace.json')));
     const restored = validateBackup(manifest, files);
     const rooms = restored.workspace.projects.flatMap(p => p.rooms);
-    if (!confirm(`Geprüfte Sicherung: ${restored.workspace.projects.length} Projekte, ${rooms.length} Räume, ${restored.photos.length} Bilder.\n\nAlle bisherigen Ausmass-Daten auf diesem Gerät ersetzen? Nicht gespeicherte Änderungen werden verworfen.`)) return;
-    workspace = await writeWorkspace(db, restored.workspace, restored.photos, true);
+    const planCount = restored.plans.length ? `, ${restored.plans.length} PDF-Pläne` : '';
+    if (!confirm(`Geprüfte Sicherung: ${restored.workspace.projects.length} Projekte, ${rooms.length} Räume, ${restored.photos.length} Bilder${planCount}.\n\nAlle bisherigen Ausmass-Daten auf diesem Gerät ersetzen? Nicht gespeicherte Änderungen werden verworfen.`)) return;
+    workspace = await writeWorkspace(db, restored.workspace, restored.photos, true, [], { plans: restored.plans, notes: restored.notes });
     for (const id of [...thumbs.keys()]) forgetThumb(id);
     sessionPhotoIds.length = 0; viewer = null; sheet = null; resetCapture(null);
     projectId = userProjects()[0]?.id;

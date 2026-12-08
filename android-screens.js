@@ -29,7 +29,7 @@ function captureScreen(capture, selected, entries) {
     <p data-capture-count>${count ? `${count} gespeicherte Aufnahme${count === 1 ? '' : 'n'}` : 'Noch keine gespeicherten Aufnahmen'}</p>
     <p id="capture-status" role="status" style="white-space:pre-line">${escape(capture.status)}</p>
     <div class="dashboard-actions"><button class="primary-button" type="button" data-capture-check>THETA prüfen</button><button class="primary-button" type="button" data-capture-shoot>Foto aufnehmen</button></div>
-    <div class="dashboard-actions"><button class="secondary-button" type="button" data-capture-gallery>Galerie öffnen</button><button class="secondary-button" type="button" data-capture-export>Export</button></div>
+    <div class="dashboard-actions"><button class="secondary-button" type="button" data-capture-gallery>Galerie öffnen</button><button class="secondary-button" type="button" data-capture-export>Export</button>${selected ? '<button class="secondary-button" type="button" data-capture-plans>Pläne (PDF)</button>' : ''}</div>
     ${count ? '' : '<p>Deine THETA-Aufnahmen erscheinen hier automatisch.</p>'}
     <div id="capture-photos">${entries.map(card).join('')}</div>`;
 }

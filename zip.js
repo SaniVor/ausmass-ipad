@@ -65,7 +65,7 @@ export function readZip(bytes) {
     if (flags !== 0x800 || method !== 0 || view.getUint32(cursor + 20, true) !== length ||
         cursor + 46 + nameLength + extra + comment > end || local + 30 > directoryStart) return fail();
     const path = decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLength));
-    if (files.has(path) || !/^(workspace\.json|photos\/[a-zA-Z0-9-]{1,80})$/.test(path)) return fail();
+    if (files.has(path) || !/^(workspace\.json|(photos|plans|notes)\/[a-zA-Z0-9-]{1,80})$/.test(path)) return fail();
     if (view.getUint32(local, true) !== 0x04034b50 || view.getUint16(local + 6, true) !== flags ||
         view.getUint16(local + 8, true) !== method || view.getUint32(local + 14, true) !== crc ||
         view.getUint32(local + 18, true) !== length || view.getUint32(local + 22, true) !== length) return fail();

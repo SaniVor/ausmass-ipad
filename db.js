@@ -3,10 +3,16 @@ const revisions = new WeakMap();
 
 export function openDatabase() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open('ausmass-web', 1);
-    request.onupgradeneeded = () => {
-      request.result.createObjectStore('state');
-      request.result.createObjectStore('photos', { keyPath: 'id' });
+    // Version 2: zusätzliche Ablagen für PDF-Pläne (Bytes) und deren Notizen; vorhandene Daten bleiben.
+    const request = indexedDB.open('ausmass-web', 2);
+    request.onupgradeneeded = event => {
+      const db = request.result;
+      if (event.oldVersion < 1) {
+        db.createObjectStore('state');
+        db.createObjectStore('photos', { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains('plans')) db.createObjectStore('plans', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('notes')) db.createObjectStore('notes', { keyPath: 'id' });
     };
     request.onerror = () => reject(request.error);
     request.onblocked = () => reject(new Error('Bitte andere Ausmass-Fenster schliessen und erneut öffnen.'));
@@ -59,7 +65,8 @@ function readCameraPositions(db) {
   });
 }
 
-export async function writeWorkspace(db, workspace, photos = [], replace = false, removeIds = []) {
+// extra (PDF-Pläne): { plans: [{id, data}], notes: [{id, pages, updatedAt}], removePlans: [id] } im selben Schreibvorgang.
+export async function writeWorkspace(db, workspace, photos = [], replace = false, removeIds = [], extra = {}) {
   const checked = validateWorkspace(workspace);
   // WebKit ephemeral/private sessions cannot persist Blob/File objects in IDB.
   // Store their exact bytes; materialise files only for display, sharing and backups.
@@ -68,7 +75,7 @@ export async function writeWorkspace(db, workspace, photos = [], replace = false
     thumbnail: photo.thumbnail ? await photo.thumbnail.arrayBuffer() : null
   })));
   await new Promise((resolve, reject) => {
-    const tx = db.transaction(['state', 'photos'], 'readwrite');
+    const tx = db.transaction(['state', 'photos', 'plans', 'notes'], 'readwrite');
     let failure;
     tx.oncomplete = resolve;
     tx.onerror = event => { failure = failure || event.target?.error || tx.error; };
@@ -80,15 +87,38 @@ export async function writeWorkspace(db, workspace, photos = [], replace = false
           throw new Error('Eine andere Ausmass-Sitzung hat Daten geändert. Bitte diese Seite neu laden, bevor du weiter speicherst.');
         }
         checked.revision = (request.result?.revision || 0) + 1;
-        if (replace) tx.objectStore('photos').clear();
+        if (replace) { tx.objectStore('photos').clear(); tx.objectStore('plans').clear(); tx.objectStore('notes').clear(); }
         for (const id of removeIds) tx.objectStore('photos').delete(id);
         for (const photo of prepared) tx.objectStore('photos').put(photo);
+        for (const id of extra.removePlans ?? []) { tx.objectStore('plans').delete(id); tx.objectStore('notes').delete(id); }
+        for (const plan of extra.plans ?? []) tx.objectStore('plans').put(plan);
+        for (const note of extra.notes ?? []) tx.objectStore('notes').put(note);
         tx.objectStore('state').put(checked, 'workspace');
       } catch (error) { failure = error; tx.abort(); }
     };
   });
   revisions.set(db, checked.revision);
   return checked;
+}
+
+// PDF-Bytes eines Plans (unverändertes Original).
+export async function getPlanData(db, id) {
+  let request;
+  await transact(db, ['plans'], 'readonly', tx => { request = tx.objectStore('plans').get(id); });
+  if (!request.result) throw new Error('Ein gespeicherter Plan fehlt. Bitte eine Sicherung wiederherstellen.');
+  const data = request.result.data;
+  return data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : new Uint8Array(data);
+}
+
+// Notizen eines Plans: { id, pages: { [Seite]: { strokes, texts } }, updatedAt } oder null.
+export async function getNotes(db, id) {
+  let request;
+  await transact(db, ['notes'], 'readonly', tx => { request = tx.objectStore('notes').get(id); });
+  return request.result ?? null;
+}
+
+export function putNotes(db, notes) {
+  return transact(db, ['notes'], 'readwrite', tx => { tx.objectStore('notes').put(notes); });
 }
 
 export async function getPhoto(db, id) {

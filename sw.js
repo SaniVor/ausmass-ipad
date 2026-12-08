@@ -1,10 +1,11 @@
 // Repair Safari's rejection of redirected cached document responses.
 // Activate immediately without reloading editors or touching IndexedDB.
-const CACHE = 'ausmass-shell-v20';
+const CACHE = 'ausmass-shell-v21';
 const scope = new URL(self.registration.scope);
 const indexURL = new URL('./index.html', scope).href;
 const ASSETS = ['./styles.css', './app.js', './core.js', './db.js', './zip.js',
-  './photo-viewer.js', './panorama.js', './android-screens.js', './organisation.js', './theta.js', './manifest.webmanifest',
+  './photo-viewer.js', './panorama.js', './android-screens.js', './organisation.js', './theta.js', './plans.js', './manifest.webmanifest',
+  './lib/pdfjs-4.10.38/pdf.min.mjs', './lib/pdfjs-4.10.38/pdf.worker.min.mjs', './lib/pdf-lib-1.17.1/pdf-lib.esm.min.js',
   './icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 const assetURLs = new Set(ASSETS.map(path => new URL(path, scope).href));
 

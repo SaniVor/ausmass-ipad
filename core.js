@@ -1,5 +1,5 @@
 export const SCHEMA = 3;
-export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {} });
+export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {}, plans: [] });
 export const uid = () => crypto.randomUUID();
 
 export function dimension(value) {
@@ -126,6 +126,17 @@ export function validateWorkspace(input) {
     if ((key !== NEUTRAL_DRAFT && !projectIds.has(key)) || !Array.isArray(value?.fields) || value.fields.length !== 11) continue;
     result.captureDrafts[key] = { roomName: shortText(value.roomName, 200), fields: value.fields.map(field => shortText(field, 200)) };
   }
+  // PDF-Pläne je Projekt (iPad-Zusatz): nur Kurzangaben; Bytes und Notizen liegen in eigenen Datenbank-Ablagen.
+  const planIds = new Set();
+  result.plans = (Array.isArray(input.plans) ? input.plans : []).filter(plan => plan && typeof plan === 'object'
+    && typeof plan.id === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(plan.id) && !planIds.has(plan.id) && planIds.add(plan.id)
+    && projectIds.has(plan.projectId) && plan.projectId !== DETACHED_ID).map(plan => ({
+    id: plan.id, projectId: plan.projectId,
+    name: shortText(plan.name, 200).trim() || 'Plan', floor: shortText(plan.floor, 60).trim(),
+    pages: Number.isSafeInteger(plan.pages) && plan.pages > 0 ? plan.pages : 1,
+    size: Number.isSafeInteger(plan.size) && plan.size >= 0 ? plan.size : 0,
+    addedAt: validDate(plan.addedAt) ?? new Date(0).toISOString()
+  }));
   return result;
 }
 export const NEUTRAL_DRAFT = 'ohne-projekt';
@@ -232,18 +243,40 @@ function uniqueFolders(entries, reserved = []) {
   return result;
 }
 
-// Zielordner aller Räume: «Ausmass/<Projekt>/<Raum>»; Räume ohne Projekt unter «Ausmass/Ohne Projekt/<Raum>».
-export function exportFolders(workspace) {
+// Projektordner «<Projekt>» (eindeutig, «Ohne Projekt» reserviert).
+function projectFolderMap(workspace) {
   const userProjects = workspace.projects.filter(project => project.id !== DETACHED_ID && project.id !== TRASH_ID);
   const projectFolders = uniqueFolders(userProjects.map(project => [project.id, project.name]), [NO_PROJECT_FOLDER]);
   projectFolders.set(DETACHED_ID, NO_PROJECT_FOLDER);
+  return projectFolders;
+}
+export const PLAN_FOLDER = 'PDF';
+
+// Zielordner aller Räume: «Ausmass/<Projekt>/<Raum>»; Räume ohne Projekt unter «Ausmass/Ohne Projekt/<Raum>».
+// Der Ordnername «PDF» ist für die Pläne reserviert (ein Raum «PDF» erhält « (2)»).
+export function exportFolders(workspace) {
+  const projectFolders = projectFolderMap(workspace);
   const rooms = new Map();
   for (const project of workspace.projects) {
     if (!projectFolders.has(project.id)) continue;
-    const roomFolders = uniqueFolders(project.rooms.map(room => [room.id, room.name]));
+    const roomFolders = uniqueFolders(project.rooms.map(room => [room.id, room.name]), project.id === DETACHED_ID ? [] : [PLAN_FOLDER]);
     for (const room of project.rooms) rooms.set(room.id, `Ausmass/${projectFolders.get(project.id)}/${roomFolders.get(room.id)}`);
   }
   return rooms;
+}
+
+// PDF-Pläne: «Ausmass/<Projekt>/PDF/<Geschoss> – <Name>.pdf» und «…-notiert.pdf» (eindeutig je Projekt).
+export function planExportPaths(workspace) {
+  const projectFolders = projectFolderMap(workspace), result = new Map();
+  for (const [projectId, folder] of projectFolders) {
+    const plans = (workspace.plans ?? []).filter(plan => plan.projectId === projectId);
+    const names = uniqueFolders(plans.map(plan => [plan.id, plan.floor ? `${plan.floor} – ${plan.name}` : plan.name]));
+    for (const plan of plans) {
+      const base = `Ausmass/${folder}/${PLAN_FOLDER}/${names.get(plan.id)}`;
+      result.set(plan.id, { original: `${base}.pdf`, annotated: `${base}-notiert.pdf`, fileName: `${names.get(plan.id)}.pdf`, annotatedName: `${names.get(plan.id)}-notiert.pdf` });
+    }
+  }
+  return result;
 }
 
 // Lage eines Fotos für den Export (Pfade relativ zum Raumordner wie bei Android).
@@ -336,5 +369,33 @@ export function validateBackup(manifest, files) {
   if (manifest.workspace.schemaVersion < SCHEMA) {
     migratePhotoMeasurements(workspace, new Map(photos.map(photo => [photo.id, photo.cameraPosition])));
   }
-  return { workspace, photos };
+  // PDF-Pläne und Notizen (ältere Sicherungen haben keine).
+  const plans = workspace.plans.map(plan => {
+    const data = files.get(`plans/${plan.id}`);
+    if (!data || (plan.size && data.length !== plan.size)) throw new Error('Ein PDF-Plan in der Sicherung fehlt oder ist beschädigt.');
+    return { id: plan.id, data: data.slice().buffer };
+  });
+  const notes = workspace.plans.flatMap(plan => {
+    const data = files.get(`notes/${plan.id}`);
+    if (!data) return [];
+    return [cleanNotes(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)), plan.id)];
+  });
+  return { workspace, photos, plans, notes };
+}
+
+// Notizen eines Plans prüfen: Striche (Farbe, Stärke, Punkte) und Texte in PDF-Seitenkoordinaten.
+export function cleanNotes(value, id) {
+  const number = n => typeof n === 'number' && Number.isFinite(n) ? n : 0;
+  const color = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c) ? c : '#d32f2f';
+  const pages = {};
+  for (const [key, page] of Object.entries(value?.pages ?? {})) {
+    if (!/^\d{1,5}$/.test(key) || !page || typeof page !== 'object') continue;
+    pages[key] = {
+      strokes: (Array.isArray(page.strokes) ? page.strokes : []).filter(s => Array.isArray(s?.points) && s.points.length >= 2).map(s => ({
+        id: shortText(s.id, 80) || uid(), color: color(s.color), width: Math.max(0.05, number(s.width)), points: s.points.slice(0, 200000).map(number) })),
+      texts: (Array.isArray(page.texts) ? page.texts : []).filter(t => typeof t?.text === 'string' && t.text.trim()).map(t => ({
+        id: shortText(t.id, 80) || uid(), x: number(t.x), y: number(t.y), text: t.text.slice(0, 500), color: color(t.color), size: Math.max(1, number(t.size)) }))
+    };
+  }
+  return { id, pages, updatedAt: validDate(value?.updatedAt) ?? new Date().toISOString() };
 }
