@@ -174,10 +174,17 @@ function exportScreen(view) {
 
 function settingsScreen(view) {
   return `${sectionHeader('Einstellungen / Diagnose')}<p>Ausmass · Version ${escape(view.version)}</p>
+    <p data-build>Fassung vom ${escape(view.build)}</p>
     ${view.native ? '<p>Diagnoseprotokolle: «Dateien» › «Ausmass Komplett» › «Ausmass»</p>' : ''}
     <p>Einzelne Originalbilder lassen sich in der Galerie oder im 360° Viewer exportieren. Den Speicherort wählst du beim Export.</p>
     <div class="editor-actions"><button type="button" class="text-button" data-backup>Sichern & wiederherstellen</button>${view.native ? '' : '<button type="button" class="text-button" data-help>Auf dem iPad installieren</button>'}${view.update ? '<button type="button" class="text-button" data-update-app>Update laden</button>' : ''}</div>
-    <p class="help-text" data-offline-status>${escape(view.offline)}</p>`;
+    <p class="help-text" data-offline-status>${escape(view.offline)}</p>
+    <section class="card"><h2>Büro-Server</h2>
+      <p class="help-text">Pläne direkt vom Datei-Server holen: Den Server einmal in der App «Dateien» verbinden; danach erscheint er bei «PDF hinzufügen» unter «Durchsuchen».</p>
+      <div class="android-field"><label for="server-address">Server-Adresse</label><input id="server-address" maxlength="300" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="smb://servername" value="${escape(view.server)}"></div>
+      <p class="error" data-server-error role="alert" hidden></p><p class="help-text" data-server-status hidden></p>
+      <div class="editor-actions"><button type="button" class="secondary-button" data-server-save>Speichern</button><button type="button" class="primary-button" data-server-connect ${view.server ? '' : 'hidden'}>Mit Büro-Server verbinden</button></div>
+    </section>`;
 }
 
 export function renderAndroidScreen({ main, workspace, page, capture, captureEntries = [], views = {}, callbacks }) {

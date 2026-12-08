@@ -123,7 +123,9 @@ export function renderPlansPage(main) {
   }
   const back = list.parent === 'projects' ? 'Projekte' : 'Aufnahmen';
   main.innerHTML = `<div class="android-title room-title-row"><div><h1>${ctx.escape(project.name)}</h1><p>Pläne (PDF)</p></div><button type="button" class="text-button" data-plans-back>${back}</button></div>
-    <div class="editor-actions"><button type="button" class="primary-button" data-plans-add>PDF hinzufügen</button></div>
+    <div class="editor-actions"><button type="button" class="primary-button" data-plans-add>PDF hinzufügen</button>${officeServer()
+      ? '<button type="button" class="secondary-button" data-plans-server>Mit Büro-Server verbinden</button>'
+      : '<button type="button" class="text-button" data-plans-server-setup>Büro-Server einrichten</button>'}</div>
     <p data-plans-status ${list.status ? '' : 'hidden'} style="white-space:pre-line">${ctx.escape(list.status)}</p>
     ${plans.length ? '' : '<p>Noch keine Pläne. Füge ein PDF aus «Dateien» hinzu.</p>'}
     ${[...groups].map(([floor, entries]) => `<h2 class="section-heading">${ctx.escape(floor)}</h2><div class="stack-actions">${entries.map(plan => `
@@ -131,6 +133,9 @@ export function renderPlansPage(main) {
       <div class="editor-actions"><button type="button" class="primary-button" data-plan-open>Öffnen</button><button type="button" class="text-button" data-plan-floor>Geschoss ändern</button><button type="button" class="text-button" data-plan-rename>Umbenennen</button><button type="button" class="text-button" data-plan-delete>Löschen</button></div></div>`).join('')}</div>`).join('')}`;
   main.querySelector('[data-plans-back]').onclick = () => ctx.navigate(list.parent);
   main.querySelector('[data-plans-add]').onclick = () => pickFiles(project.id);
+  const server = main.querySelector('[data-plans-server]'), setup = main.querySelector('[data-plans-server-setup]');
+  if (server) server.onclick = () => connectOfficeServer();
+  if (setup) setup.onclick = () => ctx.navigate('settings');
   for (const plan of plans) {
     const row = main.querySelector(`[data-plan="${plan.id}"]`);
     row.querySelector('[data-plan-open]').onclick = () => openViewer(plan.id);
@@ -147,11 +152,74 @@ function setListStatus(text) {
   if (line) { line.textContent = text; line.hidden = !text; }
 }
 
+// ---------- Büro-Server ----------
+// Die App spricht den Server nicht selbst an: iPadOS bindet ihn in «Dateien» ein, danach erscheint er im Dateifenster.
+// Die Adresse bleibt nur auf diesem Gerät (nicht in Sicherung oder Export).
+const SERVER_KEY = 'ausmass-buero-server';
+export function officeServer() {
+  try { return localStorage.getItem(SERVER_KEY) || ''; } catch { return ''; }
+}
+export function saveOfficeServer(address) {
+  try { if (address) localStorage.setItem(SERVER_KEY, address); else localStorage.removeItem(SERVER_KEY); } catch { /* unkritisch */ }
+}
+// smb://host[:port][/pfad]; «smb://» wird ergänzt, «\» wird zu «/». '' = leer (löschen), null = ungültig.
+export function normalizeServer(input) {
+  let text = String(input ?? '').trim().replace(/\\/g, '/');
+  if (!text) return '';
+  text = /^smb:/i.test(text) ? text.replace(/^smb:\/*/i, '') : text.replace(/^\/+/, '');
+  text = text.replace(/\/+$/, '');
+  const label = '[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?';
+  const match = new RegExp(`^(${label}(?:\\.${label})*)(:\\d{1,5})?((?:/[^/\\u0000-\\u001f?#]+)*)$`).exec(text);
+  if (!match || match[1].length > 253 || /\s/.test(match[1])) return null;
+  return `smb://${match[1]}${match[2] ?? ''}${match[3]}`;
+}
+const decodePart = part => { try { return decodeURIComponent(part); } catch { return part; } };
+const serverURL = address => {
+  const [, host, path] = /^smb:\/\/([^/]+)(.*)$/.exec(address);
+  return `smb://${host}${path.split('/').map(part => encodeURIComponent(decodePart(part))).join('/')}`;
+};
+// Fremde Adresse als Link öffnen: Die iPad-Hülle fängt die Navigation ab und übergibt sie an iPadOS.
+function openExternal(url) {
+  const link = document.createElement('a');
+  link.href = url;
+  link.rel = 'noopener';
+  link.hidden = true;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+async function copyAddress(dialog, address) {
+  try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(address); return true; } } catch { /* Rückfall unten */ }
+  const element = dialog.find('[data-server-address]');
+  try {
+    window.getSelection().selectAllChildren(element);
+    return document.execCommand('copy');
+  } catch { return false; }
+  finally { window.getSelection()?.removeAllRanges(); }
+}
+export function connectOfficeServer() {
+  const address = officeServer();
+  if (!address) { ctx.navigate('settings'); return; }
+  const dialog = ctx.appDialog('Büro-Server verbinden', `<p>So verbindest du den Server:</p>
+    <ol class="server-steps"><li>App «Dateien» öffnen.</li><li>Oben «…» › «Mit Server verbinden» tippen.</li>
+    <li>Adresse eingeben: <strong class="server-address" data-server-address></strong></li><li>Mit dem Windows-Benutzer anmelden.</li>
+    <li>Zurück zur Ausmass-App: «PDF hinzufügen» › «Durchsuchen» › Server.</li></ol>
+    <p class="help-text" data-copy-status hidden></p>`, []);
+  dialog.find('[data-server-address]').textContent = address;
+  const status = text => { const line = dialog.find('[data-copy-status]'); line.textContent = text; line.hidden = !text; };
+  dialog.setButtons([
+    { label: 'Adresse kopieren', action: () => copyAddress(dialog, address).then(ok => status(ok ? 'Adresse kopiert.' : 'Kopieren nicht möglich – bitte die Adresse von Hand eingeben.')) },
+    { label: 'Dateien öffnen', action: () => openExternal(serverURL(address)) },
+    { label: 'Schliessen', action: () => dialog.close() }
+  ]);
+  openExternal(serverURL(address));
+}
+
 // «PDF hinzufügen»: in der Hülle das native Dateifenster (mit Ordnern), sonst bzw. bei älterer Hülle <input type=file>.
 async function pickFiles(projectId) {
   if (ctx.isBusy()) return;
   let files;
-  try { files = await ctx.pickNativeFiles(); }
+  try { files = await ctx.pickNativeFiles(projectId); }
   catch (error) { console.error(error); setListStatus(error.message || 'Das Dateifenster konnte nicht geöffnet werden.'); return; }
   if (files === null) { pickWithInput(projectId); return; }
   if (!files.length) return; // Abbruch im Dateifenster: still

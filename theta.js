@@ -168,10 +168,11 @@ export function releasePhoto(token) {
 
 // Natives Dateifenster der Hülle für PDFs (mit Ordnern). null = nicht verfügbar (Browser oder ältere Hülle).
 // Liefert File-Objekte bzw. { name, error } für Dateien, die nicht übernommen werden konnten; [] bei Abbruch.
-export async function pickNativeFiles() {
+// key: neutraler Schlüssel (Projekt-Kennung), unter dem sich die Hülle den zuletzt verwendeten Ordner merkt.
+export async function pickNativeFiles(key) {
   if (!bridge) return null;
   let reply;
-  try { reply = await bridge.postMessage({ cmd: 'pickFiles' }); }
+  try { reply = await bridge.postMessage(key ? { cmd: 'pickFiles', key: String(key) } : { cmd: 'pickFiles' }); }
   catch (error) {
     if (/Unbekannter Befehl/.test(String(error?.message ?? error))) return null;
     throw error instanceof Error ? error : new Error(String(error));

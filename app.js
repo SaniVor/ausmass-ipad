@@ -1,7 +1,7 @@
 import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
-  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths } from './core.js';
+  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths, BUILD } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace, getPhoto, getPlanData, getNotes, putNotes } from './db.js';
-import { initPlans, openPlans, openPlanQuick, keepProject, renderPlansPage, planJobs } from './plans.js';
+import { initPlans, openPlans, openPlanQuick, keepProject, renderPlansPage, planJobs, officeServer, saveOfficeServer, normalizeServer, connectOfficeServer } from './plans.js';
 import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
@@ -151,7 +151,28 @@ function render() {
   if (page === 'projects') bindProjects();
   if (page === 'measurements') $('#main').querySelectorAll('[data-sheet-photo]').forEach(button => { button.onclick = () => openSheet(button.dataset.sheetPhoto); });
   if (page === 'export') { const back = $('#main [data-export-back]'); if (back) back.onclick = () => navigate(exportParent); }
-  if (page === 'settings') { const update = $('#main [data-update-app]'); if (update) update.onclick = updateApp; }
+  if (page === 'settings') { const update = $('#main [data-update-app]'); if (update) update.onclick = updateApp; bindServerSettings(); }
+}
+
+// Büro-Server-Adresse: nur beim Tippen auf «Speichern» prüfen und ablegen (kein Neuzeichnen beim Tippen).
+function bindServerSettings() {
+  const input = $('#server-address'), error = $('#main [data-server-error]'), status = $('#main [data-server-status]'), connect = $('#main [data-server-connect]');
+  if (!input) return;
+  $('#main [data-server-save]').onclick = () => {
+    const address = normalizeServer(input.value);
+    if (address === null) {
+      error.textContent = 'Ungültige Adresse. Beispiel: smb://servername/freigabe';
+      error.hidden = false; status.hidden = true;
+      return;
+    }
+    saveOfficeServer(address);
+    input.value = address;
+    error.hidden = true;
+    status.textContent = address ? 'Adresse gespeichert.' : 'Adresse entfernt.';
+    status.hidden = false;
+    connect.hidden = !address;
+  };
+  connect.onclick = () => connectOfficeServer();
 }
 
 // ---------- Fotos: Lage, Papierkorb, Vorschau ----------
@@ -407,7 +428,7 @@ function buildViews(room) {
   if (page === 'dashboard') return { dashboard: dashboardSummary() };
   if (page === 'theta') return { theta: { status: thetaStatus, camera: theta.state === 'connected' ? theta.camera : null, native: !!directExport } };
   if (page === 'export') return { exportPage: { status: exportStatus, direct: !!directExport, backLabel: exportParent === 'captures' ? 'Aufnahmen' : exportParent === 'projects' ? 'Projekte' : 'Dashboard' } };
-  if (page === 'settings') return { settings: { version: VERSION, native: !!directExport, offline: offlineStatus, update: !!waitingWorker } };
+  if (page === 'settings') return { settings: { version: VERSION, build: BUILD, native: !!directExport, offline: offlineStatus, update: !!waitingWorker, server: officeServer() } };
   if (page === 'projects') {
     const trashed = trashedSet(), detached = workspace.projects.find(project => project.id === detachedId);
     const names = [...new Set((detached?.rooms ?? []).filter(entry => entry.photoIds.some(id => !trashed.has(id))).map(entry => entry.name))]
@@ -1543,6 +1564,8 @@ function startDiagnose() {
   const two = n => String(n).padStart(2, '0'), now = new Date();
   const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
   diagnosePath = `Ausmass/Ausmass_Diagnose_V${VERSION.replace(' (iPad)', '-iPad')}_${stamp}.txt`;
+  const path = diagnosePath, first = `Fassung vom ${BUILD}\n`;
+  diagnoseQueue = diagnoseQueue.then(() => directExport.write(path, toBase64(new TextEncoder().encode(first)), true)).catch(() => {});
   diagnose('APPLICATION START V' + VERSION);
 }
 

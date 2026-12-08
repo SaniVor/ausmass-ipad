@@ -127,3 +127,5 @@ main{max-width:1100px;margin:0 auto;padding:max(24px,env(safe-area-inset-top)) m
 .plan-pick-head{display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere}
 .plan-pick-floor{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .plan-pick-floor select,.plan-pick-floor input{min-height:44px;flex:1 1 160px}
+.server-steps{margin:8px 0;padding-left:22px;display:flex;flex-direction:column;gap:6px}
+.server-address{overflow-wrap:anywhere;-webkit-user-select:all;user-select:all}
