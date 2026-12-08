@@ -104,7 +104,7 @@ function floorDialog(title, fileName, current) {
 let list = { projectId: null, parent: 'captures', status: '' };
 let viewer = null;
 export const plansOf = projectId => (ctx.getWorkspace().plans ?? []).filter(plan => plan.projectId === projectId);
-const hasNotes = notes => !!notes && Object.values(notes.pages ?? {}).some(page => page.strokes?.length || page.texts?.length);
+const hasNotes = notes => !!notes && Object.values(notes.pages ?? {}).some(page => page.strokes?.length || page.texts?.length || page.rooms?.length);
 const dayDate = value => { const d = new Date(value), two = n => String(n).padStart(2, '0'); return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()}`; };
 
 export function openPlans(projectId, parent) {
@@ -394,7 +394,9 @@ async function openViewer(planId) {
   const plan = plansOf(list.projectId).find(entry => entry.id === planId);
   if (!plan || ctx.isBusy()) return;
   viewer = { plan, doc: null, page: null, pageIndex: 0, pageCount: plan.pages, tool: 'move',
-    notes: null, history: new Map(), status: '', changed: false, saveTimer: 0, penSeen: false, error: '' };
+    notes: null, history: new Map(), status: '', changed: false, saveTimer: 0, penSeen: false, error: '',
+    // Raum-Marken: Fotozähler je Raumname und aktueller «Raumname für nächste Aufnahme» (bei jedem Öffnen frisch).
+    photoCount: ctx.roomPhotoCounter(plan.projectId), currentRoom: ctx.currentRoomName(plan.projectId), movingRoom: null, noTextHinted: false };
   const v = viewer;
   ctx.showPage('plans');
   try {
@@ -422,7 +424,7 @@ function renderViewer(main) {
   main.innerHTML = `<div class="plan-viewer">
     <div class="viewer-head"><div class="plan-switch"><button type="button" class="primary-button" data-plan-back>← Zurück</button><button type="button" class="primary-button" data-plan-capture>Aufnahme</button><button type="button" class="secondary-button" data-plan-list>${ctx.escape(v.plan.floor ? `${v.plan.floor} – ${v.plan.name}` : v.plan.name)}</button></div><div class="viewer-titles"><strong>${ctx.escape(v.plan.name)}</strong><small>${ctx.escape(v.plan.floor || 'Ohne Geschoss')}</small></div></div>
     <div class="plan-toolbar">
-      <div class="plan-group" role="group" aria-label="Werkzeug">${[['move', 'Verschieben'], ['pen', 'Stift'], ['text', 'Text'], ['eraser', 'Radierer']].map(([key, label]) => toolStyle[key]
+      <div class="plan-group" role="group" aria-label="Werkzeug">${[['move', 'Verschieben'], ['pen', 'Stift'], ['text', 'Text'], ['room', 'Raum'], ['eraser', 'Radierer']].map(([key, label]) => toolStyle[key]
         ? `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)} aria-haspopup="dialog" aria-expanded="false">${label}<span class="plan-tool-dot" data-tool-dot style="background:${toolStyle[key].color}"></span></button>`
         : `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)}>${label}</button>`).join('')}</div>
       <div class="plan-group"><button type="button" class="plan-tool" data-undo>Rückgängig</button><button type="button" class="plan-tool" data-redo>Wiederholen</button></div>
@@ -446,8 +448,10 @@ function renderViewer(main) {
         return;
       }
       closePanel();
+      if (key !== 'room' && v.movingRoom) { v.movingRoom = null; setViewerStatus(''); }
       v.tool = key;
       markToolbar();
+      if (key === 'room' && v.page) pageText(v, v.pageIndex).catch(() => {}); // Plantext im Hintergrund vorbereiten
     };
   });
   main.querySelector('[data-undo]').onclick = () => undoRedo('undo');
@@ -610,6 +614,7 @@ async function renderPdf() {
 function pageNotes(index = viewer.pageIndex) {
   const pages = viewer.notes.pages;
   if (!pages[index]) pages[index] = { strokes: [], texts: [] };
+  if (!Array.isArray(pages[index].rooms)) pages[index].rooms = []; // Raum-Marken (ältere Notizen haben keine)
   return pages[index];
 }
 function history(index = viewer?.pageIndex ?? 0) {
@@ -774,7 +779,321 @@ function drawNotes(extra = null) {
     c.textBaseline = 'alphabetic';
     c.fillText(text.text, sx, sy);
   }
+  for (const room of page.rooms) drawRoom(c, room);
 }
+
+// ---------- Raum-Marken ----------
+// Grösse in Bildschirm-Pixeln (zoomt nicht mit): Punkt mit Schildchen «Name · Fotos»; ohne Foto nur Umriss.
+const ROOM_COLOR = '#2e7d32', ROOM_HIGHLIGHT = '#ef6c00', ROOM_FONT = '600 13px Helvetica, Arial, sans-serif';
+const roomKey = name => String(name).trim().toLocaleLowerCase('de-CH');
+function roomBox(c, room) {
+  const [sx, sy] = toScreen(room.x, room.y), count = viewer.photoCount(room.name);
+  c.font = ROOM_FONT;
+  const label = `${room.name} · ${count}`, width = Math.ceil(c.measureText(label).width) + 14;
+  return { sx, sy, count, label, lx: sx + 14, ly: sy - 12, lw: width, lh: 24 };
+}
+function drawRoom(c, room) {
+  const box = roomBox(c, room), done = box.count > 0;
+  if (viewer.currentRoom && roomKey(room.name) === roomKey(viewer.currentRoom)) {
+    c.beginPath(); c.arc(box.sx, box.sy, 15, 0, Math.PI * 2);
+    c.lineWidth = 4; c.strokeStyle = ROOM_HIGHLIGHT; c.stroke();
+  }
+  if (viewer.movingRoom === room) c.setLineDash([4, 3]);
+  c.beginPath(); c.arc(box.sx, box.sy, 9, 0, Math.PI * 2);
+  c.fillStyle = done ? ROOM_COLOR : '#ffffff'; c.fill();
+  c.lineWidth = 3; c.strokeStyle = ROOM_COLOR; c.stroke();
+  c.beginPath();
+  if (c.roundRect) c.roundRect(box.lx, box.ly, box.lw, box.lh, 7); else c.rect(box.lx, box.ly, box.lw, box.lh);
+  c.fillStyle = done ? ROOM_COLOR : 'rgba(255,255,255,.94)'; c.fill();
+  c.lineWidth = 1.5; c.strokeStyle = ROOM_COLOR; c.stroke();
+  c.setLineDash([]);
+  c.fillStyle = done ? '#ffffff' : '#1d1b20'; c.textBaseline = 'middle';
+  c.fillText(box.label, box.lx + 7, box.sy + 0.5);
+  c.textBaseline = 'alphabetic';
+}
+// Treffer: Kreis mit 22 px Radius um den Punkt oder das Schildchen, mindestens 44 px hoch.
+function hitRoom(point) {
+  const canvas = document.querySelector('[data-plan-notes]');
+  if (!canvas || !viewer?.notes) return null;
+  const c = canvas.getContext('2d');
+  for (const room of [...pageNotes().rooms].reverse()) {
+    const box = roomBox(c, room);
+    if (Math.hypot(point[0] - box.sx, point[1] - box.sy) <= 22) return room;
+    if (point[0] >= box.lx - 4 && point[0] <= box.lx + box.lw + 4 && Math.abs(point[1] - box.sy) <= 22) return room;
+  }
+  return null;
+}
+
+// Tipp auf eine Marke: Raumname in die Aufnahmeseite übernehmen und sofort dorthin wechseln.
+function chooseRoom(room) {
+  if (viewer) leaveViewer('capture', room.name);
+}
+
+function pageOfRoom(room) {
+  for (const [key, page] of Object.entries(viewer.notes.pages)) if (page.rooms?.includes(room)) return Number(key);
+  return null;
+}
+function findRoomByName(name) {
+  for (const [key, page] of Object.entries(viewer.notes.pages)) {
+    const item = (page.rooms ?? []).find(room => roomKey(room.name) === roomKey(name));
+    if (item) return { item, page: Number(key) };
+  }
+  return null;
+}
+
+function moveRoomTo(room, [x, y]) {
+  const v = viewer;
+  v.movingRoom = null;
+  setViewerStatus('');
+  if (pageNotes().rooms.includes(room)) {
+    const from = { x: room.x, y: room.y };
+    Object.assign(room, { x, y });
+    record({ kind: 'move', id: room.id, from, to: { x, y } });
+    return;
+  }
+  const fromPage = pageOfRoom(room);
+  if (fromPage == null) { drawNotes(); return; }
+  const action = { kind: 'relocate', item: room, fromPage, toPage: v.pageIndex, fromIndex: pageNotes(fromPage).rooms.indexOf(room), from: { x: room.x, y: room.y }, to: { x, y } };
+  apply(action, 'redo');
+  record(action);
+}
+
+function placeRoom(name, x, y) {
+  if (!viewer) return;
+  const add = () => { const item = { id: ctx.uid(), x, y, name }; pageNotes().rooms.push(item); record({ kind: 'add', list: 'rooms', item }); };
+  const existing = findRoomByName(name);
+  if (!existing) { add(); return; }
+  const dialog = ctx.appDialog('Marke schon vorhanden', `<p>Auf diesem Plan gibt es bereits eine Marke «${ctx.escape(existing.item.name)}».</p>`, [
+    { label: 'Abbrechen', action: () => dialog.close() },
+    { label: 'Zusätzlich setzen', action: () => { dialog.close(); add(); } },
+    { label: 'Verschieben', action: () => { dialog.close(); moveRoomTo(existing.item, [x, y]); } }
+  ]);
+}
+
+// Tipp im Modus «Raum»: Plantext an der Stelle erkennen und den Dialog «Raum markieren» öffnen (bzw. eine Marke verschieben).
+async function roomTap(point) {
+  const v = viewer, p = toPage(...point);
+  if (v.movingRoom) { moveRoomTo(v.movingRoom, p); return; }
+  let found = { suggestion: '', alternatives: [] };
+  try { found = await findRoomText(v, p, 24 / v.s); } catch (error) { console.error(error); }
+  if (viewer !== v) return;
+  const alternatives = found.alternatives.filter(text => text !== found.suggestion);
+  const dialog = ctx.appDialog('Raum markieren', `<div class="android-field"><label for="room-mark-name">Raumname</label><input id="room-mark-name" maxlength="200" autocomplete="off" value="${ctx.escape(found.suggestion)}"></div>
+    ${alternatives.length ? `<div class="room-alternatives">${alternatives.map((text, index) => `<button type="button" class="secondary-button" data-room-alt="${index}">${ctx.escape(text)}</button>`).join('')}</div>` : ''}
+    ${found.suggestion ? '' : '<p class="help-text">Auf diesem Plan wurde an dieser Stelle kein Text erkannt.</p>'}`, []);
+  const input = dialog.find('#room-mark-name');
+  const sync = () => { dialog.find('[data-dialog-button="save"]').disabled = !input.value.trim(); };
+  dialog.dialog.querySelectorAll('[data-room-alt]').forEach(button => { button.onclick = () => { input.value = alternatives[Number(button.dataset.roomAlt)]; sync(); }; });
+  input.addEventListener('input', sync);
+  dialog.setButtons([
+    { label: 'Abbrechen', action: () => dialog.close() },
+    { label: 'Marke setzen', name: 'save', disabled: !found.suggestion, action: () => { const name = input.value.trim().slice(0, 200); if (!name) return; dialog.close(); placeRoom(name, p[0], p[1]); } }
+  ]);
+  if (!found.suggestion) setTimeout(() => input.focus(), 50);
+}
+
+// Langes Drücken bzw. Tipp im Modus «Raum»: Marke bearbeiten.
+function editRoom(room) {
+  const v = viewer;
+  if (!v) return;
+  const count = v.photoCount(room.name);
+  const dialog = ctx.appDialog(`Raum «${room.name}»`, `<p>${count === 1 ? '1 Foto' : `${count} Fotos`} zu diesem Raum im Projekt.</p>`, []);
+  dialog.setButtons([
+    { label: 'Zur Aufnahme', action: () => { dialog.close(); chooseRoom(room); } },
+    { label: 'Umbenennen', action: () => { dialog.close(); renameRoom(room); } },
+    { label: 'Verschieben', action: () => {
+      dialog.close();
+      closePanel();
+      v.movingRoom = room;
+      v.tool = 'room';
+      markToolbar();
+      setViewerStatus(`Neuen Ort für «${room.name}» antippen oder die Marke ziehen.`);
+      drawNotes();
+    } },
+    { label: 'Löschen', action: () => {
+      dialog.close();
+      const page = pageNotes(), index = page.rooms.indexOf(room);
+      if (index < 0) return;
+      page.rooms.splice(index, 1);
+      record({ kind: 'remove', entries: [{ list: 'rooms', item: room, index }] });
+    } },
+    { label: 'Schliessen', action: () => dialog.close() }
+  ]);
+}
+
+function renameRoom(room) {
+  const v = viewer;
+  const dialog = ctx.appDialog('Marke umbenennen', `<div class="android-field"><label for="room-rename">Raumname</label><input id="room-rename" maxlength="200" autocomplete="off" value="${ctx.escape(room.name)}"></div>
+    <p class="help-text" data-room-nophotos hidden>Zu diesem Namen gehören im Projekt noch keine Fotos.</p>
+    <p class="help-text">Umbenannt wird nur die Marke, nicht der Raum im Projekt.</p>`, []);
+  const input = dialog.find('#room-rename');
+  const sync = () => {
+    const name = input.value.trim();
+    dialog.find('[data-dialog-button="save"]').disabled = !name;
+    dialog.find('[data-room-nophotos]').hidden = !name || v.photoCount(name) > 0;
+  };
+  input.addEventListener('input', sync);
+  dialog.setButtons([
+    { label: 'Abbrechen', action: () => dialog.close() },
+    { label: 'Speichern', name: 'save', action: () => {
+      const name = input.value.trim().slice(0, 200);
+      if (!name || viewer !== v) return;
+      dialog.close();
+      if (name === room.name) return;
+      const from = { name: room.name };
+      room.name = name;
+      record({ kind: 'edit', id: room.id, from, to: { name } });
+    } }
+  ]);
+  sync();
+}
+
+// ---------- Plantext für Raumnamen ----------
+// Je Seite einmal getTextContent laden (im Worker), lesbare Textstücke mit Lage und Richtung in Seitenkoordinaten
+// in ein einfaches Raster einordnen; ein Tipp sucht nur in den Rasterzellen um den Finger.
+const READABLE = /[\p{L}\p{N}]/u, UNREADABLE = /[\u0000-\u001f\u007f-\u009f�-]/u;
+function pageText(v, index) {
+  const store = cached?.doc === v.doc ? (cached.text ??= new Map()) : (v.textCache ??= new Map());
+  if (!store.has(index)) {
+    const job = (async () => {
+      const page = index === v.pageIndex && v.page ? v.page : await v.doc.getPage(index + 1);
+      const started = performance.now();
+      const content = await page.getTextContent();
+      const result = buildTextIndex(content.items, page.view);
+      result.loadMs = performance.now() - started;
+      return result;
+    })();
+    job.catch(() => store.delete(index));
+    store.set(index, job);
+  }
+  return store.get(index);
+}
+
+function buildTextIndex(items, view) {
+  const pieces = [];
+  for (const item of items) {
+    const str = typeof item.str === 'string' ? item.str.replace(/\s+/g, ' ').trim() : '';
+    if (!str || !READABLE.test(str) || UNREADABLE.test(str) || !Array.isArray(item.transform)) continue;
+    const [a, b, c, d, e, f] = item.transform;
+    const length = Math.hypot(a, b);
+    if (!(length > 0)) continue;
+    const ux = a / length, uy = b / length;
+    let nx = -uy, ny = ux;
+    if (c * nx + d * ny < 0) { nx = -nx; ny = -ny; }
+    const size = item.height > 0 ? item.height : Math.hypot(c, d);
+    if (!(size > 0)) continue;
+    const width = item.width > 0 ? item.width : str.length * size * 0.5;
+    pieces.push({ str, ox: e, oy: f, ux, uy, nx, ny, size, width, angle: Math.atan2(uy, ux) });
+  }
+  const cell = Math.max(10, Math.max(Math.abs(view[2] - view[0]), Math.abs(view[3] - view[1])) / 64);
+  const grid = new Map();
+  pieces.forEach((piece, index) => {
+    const xs = [], ys = [];
+    for (const t of [0, piece.width]) for (const s of [-0.25 * piece.size, 0.95 * piece.size]) {
+      xs.push(piece.ox + t * piece.ux + s * piece.nx);
+      ys.push(piece.oy + t * piece.uy + s * piece.ny);
+    }
+    for (let ix = Math.floor(Math.min(...xs) / cell); ix <= Math.floor(Math.max(...xs) / cell); ix++) {
+      for (let iy = Math.floor(Math.min(...ys) / cell); iy <= Math.floor(Math.max(...ys) / cell); iy++) {
+        const key = `${ix},${iy}`;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(index);
+      }
+    }
+  });
+  return { pieces, cell, grid };
+}
+
+function nearPieces(index, x, y, radius) {
+  const found = new Set();
+  for (let ix = Math.floor((x - radius) / index.cell); ix <= Math.floor((x + radius) / index.cell); ix++) {
+    for (let iy = Math.floor((y - radius) / index.cell); iy <= Math.floor((y + radius) / index.cell); iy++) {
+      for (const i of index.grid.get(`${ix},${iy}`) ?? []) found.add(index.pieces[i]);
+    }
+  }
+  return found;
+}
+
+// Lage von q im Schriftsystem von p: t entlang der Zeile, s senkrecht dazu (nach «oben»).
+const localOf = (p, x, y) => ({ t: (x - p.ox) * p.ux + (y - p.oy) * p.uy, s: (x - p.ox) * p.nx + (y - p.oy) * p.ny });
+const pieceDistance = (p, x, y) => {
+  const { t, s } = localOf(p, x, y);
+  return Math.hypot(Math.max(0, -t, t - p.width), Math.max(0, -0.25 * p.size - s, s - 0.95 * p.size));
+};
+const sameStyle = (p, q) => {
+  let turn = Math.abs(p.angle - q.angle) % (Math.PI * 2);
+  if (turn > Math.PI) turn = Math.PI * 2 - turn;
+  return turn < 0.05 && p.size / q.size < 1.25 && q.size / p.size < 1.25;
+};
+
+// Alle Stücke derselben Zeile mit kleinem Abstand (ausgehend vom Stück seed).
+function lineOf(index, seed) {
+  const members = [seed];
+  let left = 0, right = seed.width, grown = true;
+  while (grown) {
+    grown = false;
+    const midT = (left + right) / 2;
+    const cx = seed.ox + midT * seed.ux, cy = seed.oy + midT * seed.uy;
+    for (const q of nearPieces(index, cx, cy, (right - left) / 2 + 3 * seed.size)) {
+      if (members.includes(q) || !sameStyle(seed, q)) continue;
+      const { t, s } = localOf(seed, q.ox, q.oy);
+      if (Math.abs(s) > 0.35 * seed.size) continue;
+      const gap = Math.max(t - right, left - (t + q.width));
+      if (gap > 1.2 * seed.size) continue;
+      members.push(q);
+      left = Math.min(left, t);
+      right = Math.max(right, t + q.width);
+      grown = true;
+    }
+  }
+  const ordered = members.map(q => ({ q, t: localOf(seed, q.ox, q.oy).t })).sort((a, b) => a.t - b.t);
+  let text = '', end = null;
+  for (const { q, t } of ordered) {
+    if (end !== null) text += t - end > 0.15 * seed.size ? ' ' : '';
+    text += q.str;
+    end = Math.max(end ?? -Infinity, t + q.width);
+  }
+  return { seed, members, left, right, text: text.replace(/\s+/g, ' ').trim() };
+}
+
+// Nächstgelegene Zeile gleicher Schrift direkt darüber (direction 1) bzw. darunter (-1), die sich mit der Zeile überlappt.
+function neighbourLine(index, line, direction) {
+  const seed = line.seed;
+  let best = null, bestGap = Infinity;
+  const midT = (line.left + line.right) / 2;
+  const cx = seed.ox + midT * seed.ux + direction * 1.3 * seed.size * seed.nx, cy = seed.oy + midT * seed.uy + direction * 1.3 * seed.size * seed.ny;
+  for (const q of nearPieces(index, cx, cy, (line.right - line.left) / 2 + 2 * seed.size)) {
+    if (line.members.includes(q) || !sameStyle(seed, q)) continue;
+    const { t, s } = localOf(seed, q.ox, q.oy);
+    const gap = s * direction;
+    if (gap < 0.6 * seed.size || gap > 1.9 * seed.size) continue;
+    if (t > line.right + seed.size || t + q.width < line.left - seed.size) continue;
+    if (gap < bestGap) { best = q; bestGap = gap; }
+  }
+  return best ? lineOf(index, best) : null;
+}
+
+// Vorschlag für den getippten Ort p (Seitenkoordinaten) mit Fingertoleranz tolerance (Seiteneinheiten).
+async function findRoomText(v, [x, y], tolerance) {
+  const index = await pageText(v, v.pageIndex);
+  const started = performance.now();
+  let hit = null, best = Infinity;
+  for (const piece of nearPieces(index, x, y, tolerance)) {
+    const distance = pieceDistance(piece, x, y);
+    if (distance <= tolerance && distance < best) { hit = piece; best = distance; }
+  }
+  const result = { suggestion: '', alternatives: [], pieces: index.pieces.length, loadMs: index.loadMs };
+  if (hit) {
+    const line = lineOf(index, hit), above = neighbourLine(index, line, 1), below = neighbourLine(index, line, -1);
+    const join = lines => lines.filter(Boolean).map(entry => entry.text).join(' ').slice(0, 200);
+    result.suggestion = join([above, line, below]);
+    result.alternatives = [...new Set([hit.str, line.text, above && join([above, line]), below && join([line, below])].filter(Boolean).map(text => text.slice(0, 200)))];
+  }
+  result.searchMs = performance.now() - started;
+  lastRoomSearch = result;
+  return result;
+}
+let lastRoomSearch = null;
 
 function drawStroke(c, stroke) {
   const pts = [];
@@ -832,8 +1151,15 @@ function apply(action, direction) {
     if (forward) for (const entry of action.entries) { const list = page[entry.list]; list.splice(list.findIndex(item => item.id === entry.item.id), 1); }
     else for (const entry of [...action.entries].reverse()) page[entry.list].splice(Math.min(entry.index, page[entry.list].length), 0, entry.item);
   } else if (action.kind === 'move' || action.kind === 'edit') {
-    const item = page.texts.find(entry => entry.id === action.id);
+    const item = page.texts.find(entry => entry.id === action.id) ?? page.rooms.find(entry => entry.id === action.id);
     if (item) Object.assign(item, forward ? action.to : action.from);
+  } else if (action.kind === 'relocate') {
+    // Raum-Marke von einer anderen Seite hierher verschoben.
+    const source = pageNotes(forward ? action.fromPage : action.toPage), target = pageNotes(forward ? action.toPage : action.fromPage);
+    const index = source.rooms.findIndex(entry => entry.id === action.item.id);
+    if (index >= 0) source.rooms.splice(index, 1);
+    Object.assign(action.item, forward ? action.to : action.from);
+    target.rooms.splice(forward ? target.rooms.length : Math.min(action.fromIndex, target.rooms.length), 0, action.item);
   }
 }
 
@@ -873,12 +1199,23 @@ function bindStage(stage) {
       if (gesture?.kind === 'draw') drawNotes();
       if (gesture?.kind === 'text-drag' && gesture.moved) Object.assign(gesture.item, gesture.from);
       if (gesture?.kind === 'erase' && gesture.entries.length) finishErase(gesture);
+      if (gesture?.kind === 'room-drag') Object.assign(gesture.item, gesture.from);
+      clearTimeout(gesture?.timer);
       startPinch();
       return;
     }
     const point = local(event);
+    // Raum-Marke: Tipp wählt den Raum (jedes Werkzeug ausser Radierer), langes Drücken öffnet die Bearbeitung.
+    const mark = v.tool !== 'eraser' ? hitRoom(point) : null;
+    if (mark && (!v.movingRoom || v.movingRoom === mark)) {
+      gesture = { kind: 'room-press', item: mark, start: point, startPage: toPage(...point), from: { x: mark.x, y: mark.y }, tx0: v.tx, ty0: v.ty, long: false };
+      const press = gesture;
+      press.timer = setTimeout(() => { if (gesture === press) { press.long = true; editRoom(mark); } }, 550);
+      return;
+    }
     const palm = v.penSeen && event.pointerType === 'touch';
     if (v.tool === 'move' || palm) { gesture = { kind: 'pan', start: point, tx0: v.tx, ty0: v.ty }; return; }
+    if (v.tool === 'room') { gesture = { kind: 'room-tap', start: point, tx0: v.tx, ty0: v.ty }; return; }
     if (v.tool === 'pen') {
       gesture = { kind: 'draw', stroke: { id: ctx.uid(), color: toolStyle.pen.color, width: strokeWidth(), points: [...toPage(...point)] }, last: point };
       drawNotes(gesture.stroke);
@@ -895,6 +1232,22 @@ function bindStage(stage) {
     pointers.set(event.pointerId, local(event));
     const point = local(event);
     if (!gesture) return;
+    if ((gesture.kind === 'room-press' && !gesture.long) || gesture.kind === 'room-tap') {
+      // Erst ab 8 px Bewegung ist es kein Tipp mehr: dann je nach Werkzeug ziehen, verschieben oder zeichnen.
+      if (Math.hypot(point[0] - gesture.start[0], point[1] - gesture.start[1]) < 8) return;
+      clearTimeout(gesture.timer);
+      if (gesture.kind === 'room-press' && v.tool === 'room') gesture.kind = 'room-drag';
+      else if (gesture.kind === 'room-tap' || v.tool === 'move' || (v.penSeen && event.pointerType === 'touch')) gesture = { kind: 'pan', start: gesture.start, tx0: gesture.tx0, ty0: gesture.ty0 };
+      else if (v.tool === 'pen') gesture = { kind: 'draw', stroke: { id: ctx.uid(), color: toolStyle.pen.color, width: strokeWidth(), points: [...toPage(...gesture.start)] }, last: gesture.start };
+      else gesture = { kind: 'ignore' };
+    }
+    if (gesture.kind === 'room-drag') {
+      const p = toPage(...point);
+      gesture.item.x = gesture.from.x + p[0] - gesture.startPage[0];
+      gesture.item.y = gesture.from.y + p[1] - gesture.startPage[1];
+      drawNotes();
+      return;
+    }
     if (gesture.kind === 'pinch' && pointers.size >= 2) {
       const [a, b] = [...pointers.values()];
       const d = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
@@ -938,8 +1291,18 @@ function bindStage(stage) {
     }
     if (pointers.size) return;
     gesture = null;
-    if (!done || event.type === 'pointercancel') { drawNotes(); return; }
-    if (done.kind === 'draw') { pageNotes().strokes.push(done.stroke); record({ kind: 'add', list: 'strokes', item: done.stroke }); }
+    clearTimeout(done?.timer);
+    if (!done || event.type === 'pointercancel') { if (done?.kind === 'room-drag') Object.assign(done.item, done.from); drawNotes(); return; }
+    if (done.kind === 'room-press') {
+      if (done.long) return;
+      if (v.movingRoom === done.item) { v.movingRoom = null; setViewerStatus(''); drawNotes(); }
+      else if (v.tool === 'room') editRoom(done.item);
+      else chooseRoom(done.item);
+    } else if (done.kind === 'room-drag') {
+      if (v.movingRoom === done.item) { v.movingRoom = null; setViewerStatus(''); }
+      record({ kind: 'move', id: done.item.id, from: done.from, to: { x: done.item.x, y: done.item.y } });
+    } else if (done.kind === 'room-tap') roomTap(done.start);
+    else if (done.kind === 'draw') { pageNotes().strokes.push(done.stroke); record({ kind: 'add', list: 'strokes', item: done.stroke }); }
     else if (done.kind === 'erase') finishErase(done);
     else if (done.kind === 'text-drag') {
       if (done.moved) record({ kind: 'move', id: done.item.id, from: done.from, to: { x: done.item.x, y: done.item.y } });
@@ -1037,7 +1400,7 @@ function editText(item) {
 
 // Plan-Ansicht verlassen: zur Liste oder mit einem Tipp zur Aufnahmeseite. Notizen werden vorher sicher gespeichert,
 // das Dokument bleibt für den schnellen Rückweg im Speicher, der automatische Export läuft danach im Hintergrund.
-async function leaveViewer(target) {
+async function leaveViewer(target, roomName = null) {
   const v = viewer;
   if (!v || v.leaving) return;
   v.leaving = true;
@@ -1050,7 +1413,8 @@ async function leaveViewer(target) {
   if (cached?.doc === v.doc && v.rendered && pdfCanvas?.width) cached.snapshot = { canvas: pdfCanvas, pageIndex: v.pageIndex, rendered: v.rendered };
   await flushNotes();
   if (viewer === v) viewer = null;
-  if (target === 'capture') ctx.openCaptureFor(list.projectId);
+  if (target === 'capture' && roomName) ctx.openCaptureWithRoom(list.projectId, roomName);
+  else if (target === 'capture') ctx.openCaptureFor(list.projectId);
   else { ctx.render(); window.scrollTo(0, 0); }
   // Nach Änderungen automatisch exportieren (nur mit der iPad-Hülle, wie bei den Fotos); Fehler später melden.
   if (v.changed && ctx.directExport) pendingExports.set(v.plan.id, v.plan.name);
@@ -1111,6 +1475,15 @@ export async function buildAnnotated(bytes, notes) {
       // Text in der angezeigten Lage waagrecht: um die Seitendrehung mitdrehen.
       target.drawText(safe(text.text), { x: text.x, y: text.y, size: text.size, font: helvetica, color: toRgb(lib, text.color), rotate: lib.degrees(rotation) });
     }
+    // Raum-Marken: Punkt und Name (ohne Fotozähler), Grösse nach Seitenformat, Name in der angezeigten Lage waagrecht.
+    const { width, height } = target.getSize(), base = Math.max(width, height) / 1000;
+    const ux = Math.cos(rotation * Math.PI / 180), uy = Math.sin(rotation * Math.PI / 180);
+    for (const room of page.rooms ?? []) {
+      const radius = 2.5 * base, size = 8 * base;
+      target.drawCircle({ x: room.x, y: room.y, size: radius, color: toRgb(lib, ROOM_COLOR) });
+      target.drawText(safe(room.name), { x: room.x + ux * 2 * radius + uy * 0.35 * size, y: room.y + uy * 2 * radius - ux * 0.35 * size,
+        size, font: helvetica, color: toRgb(lib, ROOM_COLOR), rotate: lib.degrees(rotation) });
+    }
   }
   return doc.save();
 }
@@ -1170,3 +1543,4 @@ async function exportFromViewer() {
 
 // Für Tests und Diagnose.
 export const planViewerState = () => viewer;
+export const roomSearchState = () => lastRoomSearch;

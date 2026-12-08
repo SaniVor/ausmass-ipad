@@ -115,7 +115,23 @@ initPlans({
   openCaptureFor: id => {
     if (capture.projectId === id) { viewer = null; sheet = null; page = 'captures'; render(); window.scrollTo(0, 0); }
     else openCapture(id, { parent: 'projects' });
-  }
+  },
+  // Raum-Marken: Tipp übernimmt nur den Raumnamen in den Formularstand und öffnet die Aufnahmeseite.
+  openCaptureWithRoom: (id, name) => {
+    if (capture.projectId !== id) { resetCapture(id, { parent: 'projects' }); dirty = false; editing = false; selection.clear(); }
+    capture.roomName = name;
+    capture.status = `Raum «${name}» gewählt.`;
+    viewer = null; sheet = null; page = 'captures'; render(); window.scrollTo(0, 0);
+  },
+  // Fotos je Raumname im Projekt (gleiche Namensregel wie beim Aufnehmen), ohne Papierkorb.
+  roomPhotoCounter: id => {
+    const project = userProjects().find(entry => entry.id === id), trashed = trashedSet();
+    return name => {
+      const room = project?.rooms.find(entry => sameName(entry.name, name));
+      return room ? room.photoIds.filter(photo => !trashed.has(photo)).length : 0;
+    };
+  },
+  currentRoomName: id => capture.projectId === id ? capture.roomName.trim() : ''
 });
 
 // Exportverlauf aus Hintergrund-Exporten erst schreiben, wenn keine andere Aktion den Arbeitsbereich ändert.

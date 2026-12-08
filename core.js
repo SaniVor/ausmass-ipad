@@ -1,7 +1,7 @@
 export const SCHEMA = 3;
 // Fassung: Datum des Baus · Cache-Nummer. Bei JEDER Änderung zusammen mit CACHE in sw.js hochzählen
 // (Nummer = Nummer in 'ausmass-shell-vNN', Datum = Tag der Änderung).
-export const BUILD = '08.12.2026 · 25';
+export const BUILD = '08.12.2026 · 26';
 export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {}, plans: [] });
 export const uid = () => crypto.randomUUID();
 
@@ -397,7 +397,10 @@ export function cleanNotes(value, id) {
       strokes: (Array.isArray(page.strokes) ? page.strokes : []).filter(s => Array.isArray(s?.points) && s.points.length >= 2).map(s => ({
         id: shortText(s.id, 80) || uid(), color: color(s.color), width: Math.max(0.05, number(s.width)), points: s.points.slice(0, 200000).map(number) })),
       texts: (Array.isArray(page.texts) ? page.texts : []).filter(t => typeof t?.text === 'string' && t.text.trim()).map(t => ({
-        id: shortText(t.id, 80) || uid(), x: number(t.x), y: number(t.y), text: t.text.slice(0, 500), color: color(t.color), size: Math.max(1, number(t.size)) }))
+        id: shortText(t.id, 80) || uid(), x: number(t.x), y: number(t.y), text: t.text.slice(0, 500), color: color(t.color), size: Math.max(1, number(t.size)) })),
+      // Raum-Marken (Name wie Raumnamen höchstens 200 Zeichen); ältere Notizen haben keine.
+      rooms: (Array.isArray(page.rooms) ? page.rooms : []).filter(r => typeof r?.name === 'string' && r.name.trim()).map(r => ({
+        id: shortText(r.id, 80) || uid(), x: number(r.x), y: number(r.y), name: r.name.trim().slice(0, 200) }))
     };
   }
   return { id, pages, updatedAt: validDate(value?.updatedAt) ?? new Date().toISOString() };
