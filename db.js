@@ -121,6 +121,23 @@ export function putNotes(db, notes) {
   return transact(db, ['notes'], 'readwrite', tx => { tx.objectStore('notes').put(notes); });
 }
 
+// Verkleinertes Foto (JPEG, ca. 4000 px breit) für das notierte PDF: im Bilddatensatz zwischengespeichert,
+// verschwindet mit dem Foto, gehört nicht in die Sicherung.
+export async function getExportPreview(db, id) {
+  let request;
+  await transact(db, ['photos'], 'readonly', tx => { request = tx.objectStore('photos').get(id); });
+  const data = request.result?.exportPreview;
+  return data ? new Uint8Array(data instanceof Blob ? await data.arrayBuffer() : data) : null;
+}
+
+export async function putExportPreview(db, id, bytes) {
+  const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  await transact(db, ['photos'], 'readwrite', tx => {
+    const store = tx.objectStore('photos'), request = store.get(id);
+    request.onsuccess = () => { if (request.result) store.put({ ...request.result, exportPreview: data }); };
+  });
+}
+
 export async function getPhoto(db, id) {
   let request;
   await transact(db, ['photos'], 'readonly', tx => { request = tx.objectStore('photos').get(id); });

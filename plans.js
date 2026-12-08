@@ -396,7 +396,8 @@ async function openViewer(planId) {
   viewer = { plan, doc: null, page: null, pageIndex: 0, pageCount: plan.pages, tool: 'move',
     notes: null, history: new Map(), status: '', changed: false, saveTimer: 0, penSeen: false, error: '',
     // Raum-Marken: Fotozähler je Raumname und aktueller «Raumname für nächste Aufnahme» (bei jedem Öffnen frisch).
-    photoCount: ctx.roomPhotoCounter(plan.projectId), currentRoom: ctx.currentRoomName(plan.projectId), movingRoom: null, noTextHinted: false };
+    photoCount: ctx.roomPhotoCounter(plan.projectId), photosOf: remember(ctx.roomPhotos(plan.projectId)),
+    currentRoom: ctx.currentRoomName(plan.projectId), movingRoom: null, noTextHinted: false };
   const v = viewer;
   ctx.showPage('plans');
   try {
@@ -427,6 +428,7 @@ function renderViewer(main) {
       <div class="plan-group" role="group" aria-label="Werkzeug">${[['move', 'Verschieben'], ['pen', 'Stift'], ['text', 'Text'], ['room', 'Raum'], ['eraser', 'Radierer']].map(([key, label]) => toolStyle[key]
         ? `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)} aria-haspopup="dialog" aria-expanded="false">${label}<span class="plan-tool-dot" data-tool-dot style="background:${toolStyle[key].color}"></span></button>`
         : `<button type="button" class="plan-tool" data-tool="${key}" ${pressed(v.tool, key)}>${label}</button>`).join('')}</div>
+      <div class="plan-group"><button type="button" class="plan-tool" data-photos-toggle aria-pressed="${showPhotos()}">Fotos</button></div>
       <div class="plan-group"><button type="button" class="plan-tool" data-undo>Rückgängig</button><button type="button" class="plan-tool" data-redo>Wiederholen</button></div>
       ${v.pageCount > 1 ? `<div class="plan-group"><button type="button" class="plan-tool" data-page-prev aria-label="Vorherige Seite">‹</button><span class="plan-page" data-page-label>Seite ${v.pageIndex + 1} / ${v.pageCount}</span><button type="button" class="plan-tool" data-page-next aria-label="Nächste Seite">›</button></div>` : ''}
       <button type="button" class="secondary-button" data-plan-export>Exportieren</button>
@@ -454,6 +456,12 @@ function renderViewer(main) {
       if (key === 'room' && v.page) pageText(v, v.pageIndex).catch(() => {}); // Plantext im Hintergrund vorbereiten
     };
   });
+  main.querySelector('[data-photos-toggle]').onclick = event => {
+    const on = !showPhotos();
+    try { localStorage.setItem(PHOTOS_KEY, on ? '1' : '0'); } catch { /* unkritisch */ }
+    event.currentTarget.setAttribute('aria-pressed', String(on));
+    drawNotes();
+  };
   main.querySelector('[data-undo]').onclick = () => undoRedo('undo');
   main.querySelector('[data-redo]').onclick = () => undoRedo('redo');
   const prev = main.querySelector('[data-page-prev]'), next = main.querySelector('[data-page-next]');
@@ -810,6 +818,78 @@ function drawRoom(c, room) {
   c.fillStyle = done ? '#ffffff' : '#1d1b20'; c.textBaseline = 'middle';
   c.fillText(box.label, box.lx + 7, box.sy + 0.5);
   c.textBaseline = 'alphabetic';
+  // Vorschaubild von Foto 1 rechts unterhalb der Marke (zoomunabhängig, asynchron geladen).
+  const thumb = thumbBox(room);
+  if (thumb) {
+    const image = thumbImage(thumb.photo.id);
+    if (image) {
+      const scale = Math.max(thumb.w / image.naturalWidth, thumb.h / image.naturalHeight);
+      const sw = thumb.w / scale, sh = thumb.h / scale;
+      c.drawImage(image, (image.naturalWidth - sw) / 2, (image.naturalHeight - sh) / 2, sw, sh, thumb.x, thumb.y, thumb.w, thumb.h);
+    } else { c.fillStyle = '#e7e0ec'; c.fillRect(thumb.x, thumb.y, thumb.w, thumb.h); }
+    c.lineWidth = 1; c.strokeStyle = ROOM_COLOR; c.strokeRect(thumb.x + 0.5, thumb.y + 0.5, thumb.w - 1, thumb.h - 1);
+  }
+}
+
+// ---------- Foto 1 an der Raum-Marke ----------
+// Foto 1 = zeitlich erste Aufnahme des Raums (Zuordnung über den Raumnamen, ohne Papierkorb); nichts wird in der Marke gespeichert.
+const PHOTOS_KEY = 'ausmass-plan-fotos';
+const cmText = mm => String(mm / 10).replace('.', ',');
+const VALUE_LABELS = [['widthMm', 'RB'], ['depthMm', 'RT'], ['heightMm', 'RH'], ['underlayMm', 'UB']];
+// Eingetragene Werte eines Fotos (nur ausgefüllte; Längen in cm mit Dezimalkomma wie in der App).
+function photoValues(photo) {
+  const m = photo.m ?? {}, parts = [];
+  for (const [key, label] of VALUE_LABELS) if (m[key] != null) parts.push(`${label} ${cmText(m[key])} cm`);
+  if (m.coldWater?.trim()) parts.push(`KW ${m.coldWater.trim()}`);
+  if (m.warmWater?.trim()) parts.push(`WW ${m.warmWater.trim()}`);
+  const reference = [m.referenceLengthMm != null ? `${cmText(m.referenceLengthMm)} cm` : '', m.referenceDescription?.trim() ?? ''].filter(Boolean).join(' ');
+  if (reference) parts.push(`Referenz ${reference}`);
+  for (const [key, label] of [['f1Mm', 'F1'], ['f4Mm', 'F4'], ['f5Mm', 'F5']]) if (m[key] != null) parts.push(`${label} ${cmText(m[key])} cm`);
+  return parts;
+}
+const photoStamp = iso => {
+  if (!iso) return '';
+  const d = new Date(iso), two = n => String(n).padStart(2, '0');
+  return `${two(d.getDate())}.${two(d.getMonth() + 1)}.${d.getFullYear()} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+function showPhotos() { try { return localStorage.getItem(PHOTOS_KEY) !== '0'; } catch { return true; } }
+function remember(lookup) {
+  const known = new Map();
+  return name => { const key = roomKey(name); if (!known.has(key)) known.set(key, lookup(name)); return known.get(key); };
+}
+function thumbBox(room) {
+  if (!showPhotos()) return null;
+  const photo = viewer.photosOf(room.name)[0];
+  if (!photo) return null;
+  const [sx, sy] = toScreen(room.x, room.y);
+  return { photo, x: sx + 14, y: sy + 24, w: 96, h: 48 };
+}
+const thumbImages = new Map(); // Foto-Kennung → { image, ready }
+function thumbImage(id) {
+  let entry = thumbImages.get(id);
+  if (!entry) {
+    entry = { image: new Image(), ready: false };
+    thumbImages.set(id, entry);
+    ctx.thumbURL(id).then(url => {
+      entry.image.onload = () => { entry.ready = true; if (viewer) drawNotes(); };
+      entry.image.onerror = () => thumbImages.delete(id);
+      entry.image.src = url;
+    }).catch(() => thumbImages.delete(id));
+  }
+  return entry.ready ? entry.image : null;
+}
+function hitThumb(point) {
+  if (!viewer?.notes || !showPhotos()) return null;
+  for (const room of [...pageNotes().rooms].reverse()) {
+    const box = thumbBox(room);
+    if (box && point[0] >= box.x - 4 && point[0] <= box.x + box.w + 4 && point[1] >= box.y - 4 && point[1] <= box.y + box.h + 4) return room;
+  }
+  return null;
+}
+// Tipp auf das Vorschaubild: Foto 1 im 360°-Viewer; dessen «Zurück» führt wieder an dieselbe Planstelle.
+function openRoomPhoto(room) {
+  const photo = viewer?.photosOf(room.name)[0];
+  if (photo) leaveViewer('photo', photo.id);
 }
 // Treffer: Kreis mit 22 px Radius um den Punkt oder das Schildchen, mindestens 44 px hoch.
 function hitRoom(point) {
@@ -870,28 +950,77 @@ function placeRoom(name, x, y) {
   ]);
 }
 
+// Geschoss im Namen erkennen: ohne Gross-/Kleinschreibung, Punkt/Leerzeichen tolerant («1.OG», «1 OG», «1OG», «OG1»), nur als eigenes Wort.
+function floorPattern(floor) {
+  const compact = String(floor ?? '').toUpperCase().replace(/[\s.]/g, '');
+  if (!compact) return null;
+  const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), gap = '[\\s.]*';
+  const spaced = word => [...word].map(escape).join(gap);
+  const numbered = /^(\d+)(\D+)$/.exec(compact) || /^(\D+)(\d+)$/.exec(compact);
+  let body;
+  if (numbered) {
+    const [number, word] = /^\d/.test(numbered[1]) ? [numbered[1], numbered[2]] : [numbered[2], numbered[1]];
+    body = `${number}${gap}${spaced(word)}\\.?|${spaced(word)}${gap}${number}`;
+  } else body = `${spaced(compact)}\\.?`;
+  return new RegExp(`(?<![\\p{L}\\p{N}])(?:${body})(?![\\p{L}\\p{N}])`, 'iu');
+}
+const withoutFloor = (text, pattern) => text.replace(pattern, ' ').replace(/\s+/g, ' ').trim().replace(/^[-–,:;/·]+\s*|\s*[-–,:;/·]+$/g, '').trim();
+
+// Geschoss des Plans vor den Namen (Schreibweise wie am Plan); kein Doppel; steht es am Ende, nach vorn umstellen.
+export function floorSuggestion(text, floor) {
+  const level = String(floor ?? '').trim(), pattern = floorPattern(level);
+  if (!pattern || !text) return { suggestion: text, unchanged: null };
+  const match = pattern.exec(text);
+  if (!match) return { suggestion: `${level} ${text}`, unchanged: null };
+  const rest = withoutFloor(text, pattern);
+  const atStart = !text.slice(0, match.index).trim(), atEnd = !text.slice(match.index + match[0].length).trim();
+  if (atEnd && !atStart && rest) return { suggestion: `${level} ${rest}`, unchanged: text };
+  return { suggestion: text, unchanged: null };
+}
+
+// Vorschlag und höchstens vier Alternativen aus Bezeichnung, Raumnummer(n) und Geschoss.
+export function roomProposal(found, floor) {
+  const level = String(floor ?? '').trim(), pattern = floorPattern(level);
+  const join = (...parts) => parts.filter(Boolean).join(' ').slice(0, 200);
+  if (!found.designation && !found.number) return { suggestion: '', alternatives: [] };
+  // Geschoss zur Bezeichnung (dort wird auch umgestellt), die Raumnummer bleibt am Ende.
+  const head = found.designation ? floorSuggestion(found.designation, level) : { suggestion: level, unchanged: null };
+  const main = join(head.suggestion, found.number);
+  const alternatives = [
+    found.number && found.designation ? head.suggestion : '',
+    pattern ? join(withoutFloor(found.designation, pattern), found.number) : '',
+    ...found.others.map(number => join(head.suggestion, number)),
+    head.unchanged ? join(head.unchanged, found.number) : ''
+  ];
+  return { suggestion: main, alternatives: [...new Set(alternatives)].filter(text => text && text !== main).slice(0, 4) };
+}
+
 // Tipp im Modus «Raum»: Plantext an der Stelle erkennen und den Dialog «Raum markieren» öffnen (bzw. eine Marke verschieben).
 async function roomTap(point) {
   const v = viewer, p = toPage(...point);
   if (v.movingRoom) { moveRoomTo(v.movingRoom, p); return; }
-  let found = { suggestion: '', alternatives: [] };
+  let found = { designation: '', number: '', others: [] };
   try { found = await findRoomText(v, p, 24 / v.s); } catch (error) { console.error(error); }
   if (viewer !== v) return;
-  const alternatives = found.alternatives.filter(text => text !== found.suggestion);
-  const dialog = ctx.appDialog('Raum markieren', `<div class="android-field"><label for="room-mark-name">Raumname</label><input id="room-mark-name" maxlength="200" autocomplete="off" value="${ctx.escape(found.suggestion)}"></div>
+  const floor = String(v.plan.floor ?? '').trim(), pattern = floorPattern(floor);
+  const proposal = roomProposal(found, floor), alternatives = proposal.alternatives;
+  const initial = proposal.suggestion || (floor ? `${floor} ` : '');
+  const dialog = ctx.appDialog('Raum markieren', `<div class="android-field"><label for="room-mark-name">Raumname</label><input id="room-mark-name" maxlength="200" autocomplete="off" value="${ctx.escape(initial)}"></div>
     ${alternatives.length ? `<div class="room-alternatives">${alternatives.map((text, index) => `<button type="button" class="secondary-button" data-room-alt="${index}">${ctx.escape(text)}</button>`).join('')}</div>` : ''}
-    ${found.suggestion ? '' : '<p class="help-text">Auf diesem Plan wurde an dieser Stelle kein Text erkannt.</p>'}`, []);
+    ${proposal.suggestion ? '' : '<p class="help-text">Auf diesem Plan wurde an dieser Stelle kein Text erkannt.</p>'}`, []);
   const input = dialog.find('#room-mark-name');
-  const sync = () => { dialog.find('[data-dialog-button="save"]').disabled = !input.value.trim(); };
+  // Nur das Geschoss allein ist noch kein Raumname.
+  const usable = () => { const name = input.value.trim(); return !!name && !(pattern && !withoutFloor(name, pattern)); };
+  const sync = () => { dialog.find('[data-dialog-button="save"]').disabled = !usable(); };
   dialog.dialog.querySelectorAll('[data-room-alt]').forEach(button => { button.onclick = () => { input.value = alternatives[Number(button.dataset.roomAlt)]; sync(); }; });
   input.addEventListener('input', sync);
   dialog.setButtons([
     { label: 'Abbrechen', action: () => dialog.close() },
-    { label: 'Marke setzen', name: 'save', disabled: !found.suggestion, action: () => { const name = input.value.trim().slice(0, 200); if (!name) return; dialog.close(); placeRoom(name, p[0], p[1]); } }
+    { label: 'Marke setzen', name: 'save', disabled: true, action: () => { if (!usable()) return; const name = input.value.trim().slice(0, 200); dialog.close(); placeRoom(name, p[0], p[1]); } }
   ]);
-  if (!found.suggestion) setTimeout(() => input.focus(), 50);
+  sync();
+  if (!proposal.suggestion) setTimeout(() => { input.focus(); const end = input.value.length; try { input.setSelectionRange(end, end); } catch { /* ältere Felder */ } }, 50);
 }
-
 // Langes Drücken bzw. Tipp im Modus «Raum»: Marke bearbeiten.
 function editRoom(room) {
   const v = viewer;
@@ -1026,7 +1155,21 @@ const sameStyle = (p, q) => {
   return turn < 0.05 && p.size / q.size < 1.25 && q.size / p.size < 1.25;
 };
 
-// Alle Stücke derselben Zeile mit kleinem Abstand (ausgehend vom Stück seed).
+// Art eines Textstücks: Raumnummer («12.4.07», «0.215», «C003.08», «C203.05_2»), Namensteil (Buchstaben) oder
+// Beiwerk (Koten «+3.15», Flächen «BF:6.20m²», Masszahlen «2.35», «14», Einheiten) – Beiwerk kommt nie in den Vorschlag.
+const ROOM_NUMBER = /^(?:([A-Za-z]{1,3})(?=\d))?(\d+(?:\.\d+)+)(?:[_-][A-Za-z0-9]+)?$/;
+const NOISE = /^[+\-−–±]|[:=%²³]|\d\s*(?:m2|m|cm|mm)(?![\p{L}])/iu, UNIT = /^(?:m|cm|mm|m2|bf|nf|hf|nnf|vf)$/i;
+function isRoomNumber(text) {
+  const match = ROOM_NUMBER.exec(String(text).replace(/\s+/g, ''));
+  if (!match) return false;
+  const groups = match[2].split('.');
+  // Ohne Buchstaben: mindestens zwei Punkte oder drei Ziffern nach dem letzten Punkt (Masse wie «2.35» haben zwei).
+  return !!match[1] || groups.length >= 3 || groups[groups.length - 1].length >= 3;
+}
+const pieceKind = piece => piece.kind ??= isRoomNumber(piece.str) ? 'number'
+  : /\p{L}/u.test(piece.str) && !NOISE.test(piece.str) && !UNIT.test(piece.str.trim()) ? 'name' : 'noise';
+
+// Alle Namensstücke derselben Zeile mit kleinem Abstand (ausgehend vom Stück seed).
 function lineOf(index, seed) {
   const members = [seed];
   let left = 0, right = seed.width, grown = true;
@@ -1035,7 +1178,7 @@ function lineOf(index, seed) {
     const midT = (left + right) / 2;
     const cx = seed.ox + midT * seed.ux, cy = seed.oy + midT * seed.uy;
     for (const q of nearPieces(index, cx, cy, (right - left) / 2 + 3 * seed.size)) {
-      if (members.includes(q) || !sameStyle(seed, q)) continue;
+      if (members.includes(q) || pieceKind(q) !== 'name' || !sameStyle(seed, q)) continue;
       const { t, s } = localOf(seed, q.ox, q.oy);
       if (Math.abs(s) > 0.35 * seed.size) continue;
       const gap = Math.max(t - right, left - (t + q.width));
@@ -1056,14 +1199,14 @@ function lineOf(index, seed) {
   return { seed, members, left, right, text: text.replace(/\s+/g, ' ').trim() };
 }
 
-// Nächstgelegene Zeile gleicher Schrift direkt darüber (direction 1) bzw. darunter (-1), die sich mit der Zeile überlappt.
+// Nächstgelegene Namenszeile gleicher Schrift direkt darüber (direction 1) bzw. darunter (-1), die sich mit der Zeile überlappt.
 function neighbourLine(index, line, direction) {
   const seed = line.seed;
   let best = null, bestGap = Infinity;
   const midT = (line.left + line.right) / 2;
   const cx = seed.ox + midT * seed.ux + direction * 1.3 * seed.size * seed.nx, cy = seed.oy + midT * seed.uy + direction * 1.3 * seed.size * seed.ny;
   for (const q of nearPieces(index, cx, cy, (line.right - line.left) / 2 + 2 * seed.size)) {
-    if (line.members.includes(q) || !sameStyle(seed, q)) continue;
+    if (line.members.includes(q) || pieceKind(q) !== 'name' || !sameStyle(seed, q)) continue;
     const { t, s } = localOf(seed, q.ox, q.oy);
     const gap = s * direction;
     if (gap < 0.6 * seed.size || gap > 1.9 * seed.size) continue;
@@ -1073,21 +1216,66 @@ function neighbourLine(index, line, direction) {
   return best ? lineOf(index, best) : null;
 }
 
-// Vorschlag für den getippten Ort p (Seitenkoordinaten) mit Fingertoleranz tolerance (Seiteneinheiten).
+// Bezeichnung (ein- oder zweizeilig) ab einem Namensstück, mit Umriss im Schriftsystem des Stücks.
+function designationOf(index, piece) {
+  const line = lineOf(index, piece), above = neighbourLine(index, line, 1), below = neighbourLine(index, line, -1);
+  const lines = [above, line, below].filter(Boolean), seed = line.seed;
+  let tMin = Infinity, tMax = -Infinity, sMin = Infinity, sMax = -Infinity;
+  for (const q of lines.flatMap(entry => entry.members)) {
+    const { t, s } = localOf(seed, q.ox, q.oy);
+    tMin = Math.min(tMin, t); tMax = Math.max(tMax, t + q.width);
+    sMin = Math.min(sMin, s - 0.25 * q.size); sMax = Math.max(sMax, s + 0.95 * q.size);
+  }
+  return { seed, text: lines.map(entry => entry.text).join(' ').slice(0, 200), box: { tMin, tMax, sMin, sMax }, members: lines.flatMap(entry => entry.members) };
+}
+
+// Kandidaten der Art kind um einen Umriss, sortiert nach: gleiche Schrift, Lage (bevorzugte Reihenfolge), Abstand; höchstens 8 Schriftgrössen entfernt.
+function nearbyOfKind(index, seed, box, kind, order, exclude = []) {
+  const reach = 8 * seed.size;
+  const midT = (box.tMin + box.tMax) / 2, midS = (box.sMin + box.sMax) / 2;
+  const cx = seed.ox + midT * seed.ux + midS * seed.nx, cy = seed.oy + midT * seed.uy + midS * seed.ny;
+  const found = [];
+  for (const q of nearPieces(index, cx, cy, (box.tMax - box.tMin) / 2 + reach)) {
+    if (exclude.includes(q) || pieceKind(q) !== kind) continue;
+    const centre = localOf(seed, q.ox + q.ux * q.width / 2 + q.nx * q.size * 0.35, q.oy + q.uy * q.width / 2 + q.ny * q.size * 0.35);
+    const place = centre.s < box.sMin ? 'below' : centre.s > box.sMax ? 'above' : 'side';
+    const dx = Math.max(0, box.tMin - centre.t, centre.t - box.tMax);
+    const dy = place === 'below' ? box.sMin - centre.s : place === 'above' ? centre.s - box.sMax : 0;
+    const distance = Math.hypot(dx, dy);
+    if (distance > reach) continue;
+    found.push({ q, rank: [sameStyle(seed, q) ? 0 : 1, order.indexOf(place), distance] });
+  }
+  return found.sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1] || a.rank[2] - b.rank[2]).map(entry => entry.q);
+}
+
+// Raumname für den getippten Ort p (Seitenkoordinaten) mit Fingertoleranz tolerance (Seiteneinheiten):
+// Bezeichnung + nächstgelegene Raumnummer (bevorzugt darunter); Tipp auf die Nummer sucht umgekehrt die Bezeichnung.
 async function findRoomText(v, [x, y], tolerance) {
   const index = await pageText(v, v.pageIndex);
   const started = performance.now();
   let hit = null, best = Infinity;
   for (const piece of nearPieces(index, x, y, tolerance)) {
+    if (pieceKind(piece) === 'noise') continue;
     const distance = pieceDistance(piece, x, y);
     if (distance <= tolerance && distance < best) { hit = piece; best = distance; }
   }
-  const result = { suggestion: '', alternatives: [], pieces: index.pieces.length, loadMs: index.loadMs };
+  const result = { designation: '', number: '', others: [], pieces: index.pieces.length, loadMs: index.loadMs };
   if (hit) {
-    const line = lineOf(index, hit), above = neighbourLine(index, line, 1), below = neighbourLine(index, line, -1);
-    const join = lines => lines.filter(Boolean).map(entry => entry.text).join(' ').slice(0, 200);
-    result.suggestion = join([above, line, below]);
-    result.alternatives = [...new Set([hit.str, line.text, above && join([above, line]), below && join([line, below])].filter(Boolean).map(text => text.slice(0, 200)))];
+    let designation = null, numbers;
+    if (pieceKind(hit) === 'number') {
+      const point = localOf(hit, hit.ox, hit.oy), box = { tMin: 0, tMax: hit.width, sMin: point.s - 0.25 * hit.size, sMax: 0.95 * hit.size };
+      const label = nearbyOfKind(index, hit, box, 'name', ['above', 'side', 'below'])[0];
+      if (label) designation = designationOf(index, label);
+      numbers = [hit, ...(designation ? nearbyOfKind(index, designation.seed, designation.box, 'number', ['below', 'side', 'above'], [hit]) : [])];
+    } else {
+      designation = designationOf(index, hit);
+      numbers = nearbyOfKind(index, designation.seed, designation.box, 'number', ['below', 'side', 'above']);
+    }
+    result.designation = designation?.text ?? '';
+    const lowered = result.designation.toLowerCase().replace(/\s+/g, '');
+    const texts = [...new Set(numbers.map(q => q.str.replace(/\s+/g, '')))].filter(text => !lowered.includes(text.toLowerCase()));
+    result.number = texts[0] ?? '';
+    result.others = texts.slice(1, 3);
   }
   result.searchMs = performance.now() - started;
   lastRoomSearch = result;
@@ -1206,6 +1394,11 @@ function bindStage(stage) {
     }
     const point = local(event);
     // Raum-Marke: Tipp wählt den Raum (jedes Werkzeug ausser Radierer), langes Drücken öffnet die Bearbeitung.
+    const photoMark = v.tool !== 'eraser' && !v.movingRoom ? hitThumb(point) : null;
+    if (photoMark) {
+      gesture = { kind: 'room-press', photo: true, item: photoMark, start: point, startPage: toPage(...point), from: { x: photoMark.x, y: photoMark.y }, tx0: v.tx, ty0: v.ty, long: false };
+      return;
+    }
     const mark = v.tool !== 'eraser' ? hitRoom(point) : null;
     if (mark && (!v.movingRoom || v.movingRoom === mark)) {
       gesture = { kind: 'room-press', item: mark, start: point, startPage: toPage(...point), from: { x: mark.x, y: mark.y }, tx0: v.tx, ty0: v.ty, long: false };
@@ -1236,8 +1429,8 @@ function bindStage(stage) {
       // Erst ab 8 px Bewegung ist es kein Tipp mehr: dann je nach Werkzeug ziehen, verschieben oder zeichnen.
       if (Math.hypot(point[0] - gesture.start[0], point[1] - gesture.start[1]) < 8) return;
       clearTimeout(gesture.timer);
-      if (gesture.kind === 'room-press' && v.tool === 'room') gesture.kind = 'room-drag';
-      else if (gesture.kind === 'room-tap' || v.tool === 'move' || (v.penSeen && event.pointerType === 'touch')) gesture = { kind: 'pan', start: gesture.start, tx0: gesture.tx0, ty0: gesture.ty0 };
+      if (gesture.kind === 'room-press' && v.tool === 'room' && !gesture.photo) gesture.kind = 'room-drag';
+      else if (gesture.kind === 'room-tap' || v.tool === 'move' || v.tool === 'room' || (v.penSeen && event.pointerType === 'touch')) gesture = { kind: 'pan', start: gesture.start, tx0: gesture.tx0, ty0: gesture.ty0 };
       else if (v.tool === 'pen') gesture = { kind: 'draw', stroke: { id: ctx.uid(), color: toolStyle.pen.color, width: strokeWidth(), points: [...toPage(...gesture.start)] }, last: gesture.start };
       else gesture = { kind: 'ignore' };
     }
@@ -1295,7 +1488,8 @@ function bindStage(stage) {
     if (!done || event.type === 'pointercancel') { if (done?.kind === 'room-drag') Object.assign(done.item, done.from); drawNotes(); return; }
     if (done.kind === 'room-press') {
       if (done.long) return;
-      if (v.movingRoom === done.item) { v.movingRoom = null; setViewerStatus(''); drawNotes(); }
+      if (done.photo) openRoomPhoto(done.item);
+      else if (v.movingRoom === done.item) { v.movingRoom = null; setViewerStatus(''); drawNotes(); }
       else if (v.tool === 'room') editRoom(done.item);
       else chooseRoom(done.item);
     } else if (done.kind === 'room-drag') {
@@ -1413,7 +1607,8 @@ async function leaveViewer(target, roomName = null) {
   if (cached?.doc === v.doc && v.rendered && pdfCanvas?.width) cached.snapshot = { canvas: pdfCanvas, pageIndex: v.pageIndex, rendered: v.rendered };
   await flushNotes();
   if (viewer === v) viewer = null;
-  if (target === 'capture' && roomName) ctx.openCaptureWithRoom(list.projectId, roomName);
+  if (target === 'photo') { const planId = v.plan.id; ctx.openPhotoFromPlan(roomName, () => openViewer(planId)); }
+  else if (target === 'capture' && roomName) ctx.openCaptureWithRoom(list.projectId, roomName);
   else if (target === 'capture') ctx.openCaptureFor(list.projectId);
   else { ctx.render(); window.scrollTo(0, 0); }
   // Nach Änderungen automatisch exportieren (nur mit der iPad-Hülle, wie bei den Fotos); Fehler später melden.
@@ -1452,14 +1647,15 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 const toRgb = (lib, hex) => lib.rgb(parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255);
 
 // Notiertes PDF: Original laden, Striche und Texte als Vektor-Inhalt auf die Seiten zeichnen (der Plan wird nicht gerastert).
-export async function buildAnnotated(bytes, notes) {
+// extras: photosOf (Raumname → Fotos), thumbnail/large (Foto-Kennung → JPEG-Bytes), annotatedPath (Ziel des PDFs).
+export async function buildAnnotated(bytes, notes, extras = {}) {
   const lib = await pdfLib();
   let doc;
   try { doc = await lib.PDFDocument.load(bytes, { updateMetadata: false }); }
   catch (error) { throw Object.assign(new Error('Dieses PDF lässt sich nicht beschreiben (verschlüsselt oder beschädigt). Exportiert wird nur das Original.'), { cause: error }); }
   const helvetica = await doc.embedFont(lib.StandardFonts.Helvetica);
   const safe = text => [...text.replace(/\s+/g, ' ')].map(ch => { try { helvetica.encodeText(ch); return ch; } catch { return '?'; } }).join('');
-  const pages = doc.getPages();
+  const pages = doc.getPages(), withPhotos = [];
   for (const [key, page] of Object.entries(notes.pages ?? {})) {
     const target = pages[Number(key)];
     if (!target) continue;
@@ -1483,10 +1679,94 @@ export async function buildAnnotated(bytes, notes) {
       target.drawCircle({ x: room.x, y: room.y, size: radius, color: toRgb(lib, ROOM_COLOR) });
       target.drawText(safe(room.name), { x: room.x + ux * 2 * radius + uy * 0.35 * size, y: room.y + uy * 2 * radius - ux * 0.35 * size,
         size, font: helvetica, color: toRgb(lib, ROOM_COLOR), rotate: lib.degrees(rotation) });
+      const photo = extras.photosOf?.(room.name)?.[0];
+      if (photo) withPhotos.push({ room, target, rotation, base, ux, uy, radius, size, photo });
     }
   }
+  // Je Raum mit Foto 1: angehängte Seite mit Foto und Werten, kleines Bild mit Verknüpfung bei der Marke (nacheinander, speicherschonend).
+  const rooms = new Map(); // je Raum EINE angehängte Seite, auch bei mehreren Marken desselben Raums
+  for (const entry of withPhotos) { const key = roomKey(entry.room.name); if (!rooms.has(key)) rooms.set(key, []); rooms.get(key).push(entry); }
+  for (const marks of rooms.values()) await addRoomPhoto(lib, doc, helvetica, safe, marks, extras);
   return doc.save();
 }
+
+// Relativer Pfad vom Ordner der Datei from zur Datei to (beide relativ zum Dokumente-Ordner, mit «/»).
+function relativePath(from, to) {
+  const a = from.split('/').slice(0, -1), b = to.split('/');
+  let same = 0;
+  while (same < a.length && same < b.length - 1 && a[same] === b[same]) same++;
+  return [...Array(a.length - same).fill('..'), ...b.slice(same)].join('/');
+}
+
+function addLink(lib, doc, page, rect, entries) {
+  const link = doc.context.obj({ Type: 'Annot', Subtype: 'Link', Rect: rect, Border: [0, 0, 0], F: 4, ...entries });
+  page.node.addAnnot(doc.context.register(link));
+}
+
+async function addRoomPhoto(lib, doc, font, safe, marks, extras) {
+  const { room, target, photo } = marks[0];
+  const green = toRgb(lib, ROOM_COLOR), blue = lib.rgb(0.08, 0.4, 0.75);
+  const embed = async data => { try { return data ? await doc.embedJpg(data) : null; } catch (error) { console.error(error); return null; } };
+  const load = async getter => { try { return getter ? await getter(photo.id) : null; } catch (error) { console.error(error); return null; } };
+  const thumbnail = await embed(await load(extras.thumbnail));
+  // Grosses Bild (ca. 4000 px); scheitert es, nimmt die Seite das kleine Vorschaubild – der Export bricht nie ab.
+  const picture = (await embed(await load(extras.large))) ?? thumbnail;
+
+  // Angehängte Seite (A4 quer): Titel, Foto 1 mit Datum/Datei, Werte, Rundumbild über die Breite, Verknüpfungen unten.
+  const sheet = doc.addPage([842, 595]);
+  sheet.drawText(safe(room.name), { x: 36, y: 552, size: 18, font, color: green });
+  sheet.drawText(safe(['Foto 1', photoStamp(photo.capturedAt), photo.fileName].filter(Boolean).join(' · ')), { x: 36, y: 532, size: 10, font });
+  let y = 516;
+  const words = safe(photoValues(photo).join(' · ')).split(' ');
+  let line = '';
+  for (const word of words) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && font.widthOfTextAtSize(next, 10) > 770) { sheet.drawText(line, { x: 36, y, size: 10, font }); y -= 13; line = word; } else line = next;
+  }
+  if (line) { sheet.drawText(line, { x: 36, y, size: 10, font }); y -= 13; }
+  if (picture) {
+    const top = y - 6, maxWidth = 770, maxHeight = top - 60;
+    const scale = Math.min(maxWidth / picture.width, maxHeight / picture.height);
+    const w = picture.width * scale, h = picture.height * scale;
+    sheet.drawImage(picture, { x: 36 + (maxWidth - w) / 2, y: top - h, width: w, height: h });
+  }
+  // «zurück zum Plan» (Pfeil als Vektor, Helvetica kennt «←» nicht) und «Originalfoto öffnen» (relativer Pfad im Exportordner).
+  sheet.drawSvgPath('M 0 0 L 8 -5 L 8 5 Z', { x: 36, y: 34, color: blue });
+  sheet.drawText('zurück zum Plan', { x: 50, y: 30, size: 11, font, color: blue });
+  addLink(lib, doc, sheet, [30, 22, 50 + font.widthOfTextAtSize('zurück zum Plan', 11) + 6, 44], { Dest: [target.ref, 'Fit'] });
+  if (photo.original && extras.annotatedPath) {
+    const path = relativePath(extras.annotatedPath, photo.original), label = 'Originalfoto öffnen';
+    sheet.drawText(label, { x: 300, y: 30, size: 11, font, color: blue });
+    addLink(lib, doc, sheet, [294, 22, 300 + font.widthOfTextAtSize(label, 11) + 6, 44], {
+      A: { S: 'Launch', F: { Type: 'Filespec', F: lib.PDFHexString.fromText(path), UF: lib.PDFHexString.fromText(path) }, NewWindow: true } });
+  }
+
+  // Kleines Bild rechts unterhalb jeder Marke (in der angezeigten Lage), Klick springt auf die angehängte Seite.
+  for (const { room, target, rotation, base, ux, uy, radius, size } of thumbnail ? marks : []) {
+    const w = 40 * base, h = w * thumbnail.height / thumbnail.width, k = 0.85 * size + h;
+    const ox = room.x + ux * 2 * radius + uy * k, oy = room.y + uy * 2 * radius - ux * k;
+    target.drawImage(thumbnail, { x: ox, y: oy, width: w, height: h, rotate: lib.degrees(rotation) });
+    const corners = [[0, 0], [w, 0], [0, h], [w, h]].map(([a, b]) => [ox + ux * a - uy * b, oy + uy * a + ux * b]);
+    const xs = corners.map(point => point[0]), ys = corners.map(point => point[1]);
+    addLink(lib, doc, target, [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], { Dest: [sheet.ref, 'Fit'] });
+  }
+}
+
+// Fingerabdruck von Foto 1 und dessen Werten je Marke: ändert sich etwas, wird das notierte PDF neu geschrieben.
+function markPhotosPrint(notes, photosOf) {
+  const shown = [];
+  for (const page of Object.values(notes.pages ?? {})) {
+    for (const room of page.rooms ?? []) {
+      const photo = photosOf(room.name)[0];
+      if (photo) shown.push([room.name, photo.id, photo.fileName, photo.capturedAt, photo.original, photo.m]);
+    }
+  }
+  if (!shown.length) return '';
+  let hash = 0x811c9dc5;
+  for (const char of JSON.stringify(shown)) { hash ^= char.charCodeAt(0); hash = Math.imul(hash, 0x01000193) >>> 0; }
+  return hash.toString(16);
+}
+const hasRooms = notes => Object.values(notes?.pages ?? {}).some(page => page.rooms?.length);
 
 // Exportaufträge aller Pläne (für Gesamt-Export und ZIP): Original immer, notiert nur mit Notizen.
 export async function planJobs() {
@@ -1497,11 +1777,37 @@ export async function planJobs() {
     jobs.push({ key: JSON.stringify(['plan', plan.id, place.original, plan.size]), path: place.original, name: place.fileName, bytes: () => ctx.getPlanData(plan.id) });
     const notes = await ctx.getNotes(plan.id);
     if (hasNotes(notes)) {
-      jobs.push({ key: JSON.stringify(['plan-notes', plan.id, place.annotated, notes.updatedAt]), path: place.annotated, name: place.annotatedName,
-        bytes: async () => buildAnnotated(await ctx.getPlanData(plan.id), notes) });
+      const photosOf = remember(ctx.roomPhotos(plan.projectId)), print = markPhotosPrint(notes, photosOf);
+      const extras = { photosOf, thumbnail: ctx.photoThumbnailBytes, large: ctx.photoExportJpeg, annotatedPath: place.annotated };
+      jobs.push({ key: JSON.stringify(['plan-notes', plan.id, place.annotated, notes.updatedAt, ...(print ? [print] : [])]), path: place.annotated, name: place.annotatedName,
+        marked: hasRooms(notes), planName: plan.name, bytes: async () => buildAnnotated(await ctx.getPlanData(plan.id), notes, extras) });
     }
   }
   return jobs;
+}
+
+// Nach Änderungen am Arbeitsbereich (Aufnahme, Messblatt, Papierkorb …): notierte PDFs mit Raum-Marken im Hintergrund
+// neu schreiben, wenn sich Foto 1 oder dessen Werte geändert haben (nur mit der iPad-Hülle; Fehler wie bisher melden).
+let refreshTimer = 0;
+export function refreshMarkedPlans() {
+  if (!ctx?.directExport) return;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(runRefresh, 1500);
+}
+async function runRefresh() {
+  if (viewer || exporting || ctx.isBusy()) { refreshMarkedPlans(); return; }
+  exporting = true;
+  const written = [];
+  try {
+    const known = new Set(ctx.getWorkspace().exportHistory);
+    const jobs = (await planJobs()).filter(job => job.marked && !known.has(job.key));
+    for (const job of jobs) {
+      try { await ctx.writeBlob(job.path, new Blob([await job.bytes()], { type: 'application/pdf' })); written.push(job.key); }
+      catch (error) { console.error(error); ctx.notify(`Plan «${job.planName}»: ${error.message || 'Export fehlgeschlagen.'}`, true); }
+    }
+  } catch (error) { console.error(error); }
+  finally { exporting = false; }
+  if (written.length) await ctx.rememberExports(written).catch(error => console.error(error));
 }
 
 async function exportPlan(planId, { force = false } = {}) {

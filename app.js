@@ -1,7 +1,7 @@
 import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
   measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths, BUILD } from './core.js';
-import { openDatabase, loadWorkspace, writeWorkspace, getPhoto, getPlanData, getNotes, putNotes } from './db.js';
-import { initPlans, openPlans, openPlanQuick, keepProject, renderPlansPage, planJobs, officeServer, saveOfficeServer, normalizeServer, connectOfficeServer } from './plans.js';
+import { openDatabase, loadWorkspace, writeWorkspace as storeWorkspace, getPhoto, getPlanData, getNotes, putNotes, getExportPreview, putExportPreview } from './db.js';
+import { initPlans, openPlans, openPlanQuick, keepProject, renderPlansPage, planJobs, refreshMarkedPlans, officeServer, saveOfficeServer, normalizeServer, connectOfficeServer } from './plans.js';
 import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
@@ -131,8 +131,59 @@ initPlans({
       return room ? room.photoIds.filter(photo => !trashed.has(photo)).length : 0;
     };
   },
-  currentRoomName: id => capture.projectId === id ? capture.roomName.trim() : ''
+  currentRoomName: id => capture.projectId === id ? capture.roomName.trim() : '',
+  // Fotos je Raumname im Projekt, zeitlich aufsteigend (das erste ist «Foto 1»), ohne Papierkorb.
+  roomPhotos: id => {
+    const project = userProjects().find(entry => entry.id === id), trashed = trashedSet();
+    return name => {
+      const room = project?.rooms.find(entry => sameName(entry.name, name));
+      if (!room) return [];
+      return room.photoIds.filter(photo => !trashed.has(photo)).map(photo => ({ id: photo, fileName: indexEntry(photo).name || '',
+        capturedAt: indexEntry(photo).capturedAt ?? null, m: workspace.photoMeasurements[photo] ?? null, original: exportPlace(workspace, photo)?.original ?? '' }))
+        .sort((a, b) => String(a.capturedAt ?? '').localeCompare(String(b.capturedAt ?? '')));
+    };
+  },
+  thumbURL: id => thumbURL(id),
+  photoThumbnailBytes: async id => { const photo = await getPhoto(db, id); return photo.thumbnail ? new Uint8Array(await photo.thumbnail.arrayBuffer()) : null; },
+  photoExportJpeg: id => photoExportJpeg(id),
+  // 360°-Viewer aus der Plan-Ansicht: «← Zurück» führt über back wieder in den Plan.
+  openPhotoFromPlan: (id, back) => { viewer = { photoId: id, back }; sheet = null; page = 'captures'; render(); window.scrollTo(0, 0); }
 });
+
+// Jede Änderung am Arbeitsbereich kann Foto 1 oder Werte an Raum-Marken ändern: notierte Pläne im Hintergrund prüfen.
+async function writeWorkspace(...args) {
+  const result = await storeWorkspace(...args);
+  refreshMarkedPlans();
+  return result;
+}
+
+// Foto für das notierte PDF auf ca. 4000 px Breite verkleinern (einmal, dann im Bilddatensatz zwischengespeichert).
+// Speicherschonend: wenn möglich direkt beim Dekodieren verkleinern; Fehler → null (dann nimmt das PDF das Vorschaubild).
+const EXPORT_WIDTH = 4000;
+async function photoExportJpeg(id) {
+  try {
+    const cached = await getExportPreview(db, id);
+    if (cached) return cached;
+  } catch { /* neu rechnen */ }
+  let bitmap = null, canvas = null;
+  try {
+    const photo = await getPhoto(db, id);
+    try { bitmap = await createImageBitmap(photo.data, { resizeWidth: EXPORT_WIDTH, resizeQuality: 'high' }); }
+    catch { bitmap = await createImageBitmap(photo.data); }
+    const scale = Math.min(1, EXPORT_WIDTH / bitmap.width);
+    canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close(); bitmap = null;
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+    if (!blob) return null;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    putExportPreview(db, id, bytes).catch(error => console.error(error));
+    return bytes;
+  } catch (error) { console.error(error); return null; }
+  finally { bitmap?.close(); if (canvas) canvas.width = canvas.height = 0; }
+}
 
 // Exportverlauf aus Hintergrund-Exporten erst schreiben, wenn keine andere Aktion den Arbeitsbereich ändert.
 async function rememberExportsWhenIdle(keys) {
@@ -368,7 +419,9 @@ function openViewer(id) {
 }
 
 function closeViewer() {
+  const back = viewer?.back;
   viewer = null;
+  if (back) { back(); return; } // aus der Plan-Ansicht geöffnet: zurück an dieselbe Planstelle
   render();
 }
 
