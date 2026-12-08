@@ -1,7 +1,7 @@
 // Repair Safari's rejection of redirected cached document responses.
 // Activate immediately without reloading editors or touching IndexedDB.
 // Bei JEDER Änderung hochzählen, zusammen mit BUILD in core.js (gleiche Nummer, Datum der Änderung).
-const CACHE = 'ausmass-shell-v27';
+const CACHE = 'ausmass-shell-v28';
 const scope = new URL(self.registration.scope);
 const indexURL = new URL('./index.html', scope).href;
 const ASSETS = ['./styles.css', './app.js', './core.js', './db.js', './zip.js',

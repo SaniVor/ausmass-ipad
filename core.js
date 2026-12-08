@@ -1,7 +1,7 @@
 export const SCHEMA = 3;
 // Fassung: Datum des Baus · Cache-Nummer. Bei JEDER Änderung zusammen mit CACHE in sw.js hochzählen
 // (Nummer = Nummer in 'ausmass-shell-vNN', Datum = Tag der Änderung).
-export const BUILD = '08.12.2026 · 27';
+export const BUILD = '08.12.2026 · 28';
 export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {}, plans: [] });
 export const uid = () => crypto.randomUUID();
 
@@ -246,14 +246,16 @@ function uniqueFolders(entries, reserved = []) {
   return result;
 }
 
-// Projektordner «<Projekt>» (eindeutig, «Ohne Projekt» reserviert).
+// Projektordner «<Projekt>» (eindeutig; «Ohne Projekt» und «Diagnose» sind reserviert).
 function projectFolderMap(workspace) {
   const userProjects = workspace.projects.filter(project => project.id !== DETACHED_ID && project.id !== TRASH_ID);
-  const projectFolders = uniqueFolders(userProjects.map(project => [project.id, project.name]), [NO_PROJECT_FOLDER]);
+  const projectFolders = uniqueFolders(userProjects.map(project => [project.id, project.name]), [NO_PROJECT_FOLDER, DIAGNOSE_FOLDER]);
   projectFolders.set(DETACHED_ID, NO_PROJECT_FOLDER);
   return projectFolders;
 }
 export const PLAN_FOLDER = 'PDF';
+// Diagnoseprotokolle (nur auf Wunsch) unter «Ausmass/Diagnose»; ein Projekt «Diagnose» erhält « (2)».
+export const DIAGNOSE_FOLDER = 'Diagnose';
 
 // Zielordner aller Räume: «Ausmass/<Projekt>/<Raum>»; Räume ohne Projekt unter «Ausmass/Ohne Projekt/<Raum>».
 // Der Ordnername «PDF» ist für die Pläne reserviert (ein Raum «PDF» erhält « (2)»).

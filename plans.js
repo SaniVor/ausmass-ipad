@@ -938,15 +938,23 @@ function moveRoomTo(room, [x, y]) {
   record(action);
 }
 
+// Gesetzte Marke gilt sofort als gewählter Raum: Name in den Formularstand (nur dieses Feld), Ring an der Marke.
+// Rückgängig entfernt nur die Marke; der Raumname auf der Aufnahmeseite bleibt stehen.
+function selectRoom(name) {
+  if (!viewer) return;
+  viewer.currentRoom = name;
+  ctx.chooseRoomName(list.projectId, name);
+}
+
 function placeRoom(name, x, y) {
   if (!viewer) return;
-  const add = () => { const item = { id: ctx.uid(), x, y, name }; pageNotes().rooms.push(item); record({ kind: 'add', list: 'rooms', item }); };
+  const add = () => { const item = { id: ctx.uid(), x, y, name }; pageNotes().rooms.push(item); selectRoom(name); record({ kind: 'add', list: 'rooms', item }); };
   const existing = findRoomByName(name);
   if (!existing) { add(); return; }
   const dialog = ctx.appDialog('Marke schon vorhanden', `<p>Auf diesem Plan gibt es bereits eine Marke «${ctx.escape(existing.item.name)}».</p>`, [
     { label: 'Abbrechen', action: () => dialog.close() },
     { label: 'Zusätzlich setzen', action: () => { dialog.close(); add(); } },
-    { label: 'Verschieben', action: () => { dialog.close(); moveRoomTo(existing.item, [x, y]); } }
+    { label: 'Verschieben', action: () => { dialog.close(); selectRoom(existing.item.name); moveRoomTo(existing.item, [x, y]); } }
   ]);
 }
 
@@ -1070,7 +1078,9 @@ function renameRoom(room) {
       dialog.close();
       if (name === room.name) return;
       const from = { name: room.name };
+      const current = !!v.currentRoom && roomKey(v.currentRoom) === roomKey(room.name);
       room.name = name;
+      if (current) selectRoom(name); // nur die Marke des aktuellen Raums zieht den neuen Namen nach
       record({ kind: 'edit', id: room.id, from, to: { name } });
     } }
   ]);

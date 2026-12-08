@@ -1,5 +1,5 @@
 import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
-  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths, BUILD } from './core.js';
+  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths, BUILD, DIAGNOSE_FOLDER } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace as storeWorkspace, getPhoto, getPlanData, getNotes, putNotes, getExportPreview, putExportPreview } from './db.js';
 import { initPlans, openPlans, openPlanQuick, keepProject, renderPlansPage, planJobs, refreshMarkedPlans, officeServer, saveOfficeServer, normalizeServer, connectOfficeServer } from './plans.js';
 import { makeZip, readZip } from './zip.js';
@@ -119,9 +119,13 @@ initPlans({
   // Raum-Marken: Tipp übernimmt nur den Raumnamen in den Formularstand und öffnet die Aufnahmeseite.
   openCaptureWithRoom: (id, name) => {
     if (capture.projectId !== id) { resetCapture(id, { parent: 'projects' }); dirty = false; editing = false; selection.clear(); }
-    capture.roomName = name;
-    capture.status = `Raum «${name}» gewählt.`;
+    chooseRoomName(id, name);
     viewer = null; sheet = null; page = 'captures'; render(); window.scrollTo(0, 0);
+  },
+  // Gesetzte Marke: Raumname sofort in den Formularstand übernehmen, ohne die Plan-Ansicht zu verlassen.
+  chooseRoomName: (id, name) => {
+    if (capture.projectId !== id) resetCapture(id, { parent: 'projects' });
+    chooseRoomName(id, name);
   },
   // Fotos je Raumname im Projekt (gleiche Namensregel wie beim Aufnehmen), ohne Papierkorb.
   roomPhotoCounter: id => {
@@ -185,6 +189,13 @@ async function photoExportJpeg(id) {
   finally { bitmap?.close(); if (canvas) canvas.width = canvas.height = 0; }
 }
 
+// Über Raum-Marken gewählte Raumnamen je Projekt (nur für diese Sitzung).
+const chosenRooms = new Map();
+function chooseRoomName(id, name) {
+  capture.roomName = name;
+  capture.status = `Raum «${name}» gewählt.`;
+  if (id) chosenRooms.set(id, name);
+}
 // Exportverlauf aus Hintergrund-Exporten erst schreiben, wenn keine andere Aktion den Arbeitsbereich ändert.
 async function rememberExportsWhenIdle(keys) {
   while (busy) await new Promise(resolve => setTimeout(resolve, 250));
@@ -218,7 +229,18 @@ function render() {
   if (page === 'projects') bindProjects();
   if (page === 'measurements') $('#main').querySelectorAll('[data-sheet-photo]').forEach(button => { button.onclick = () => openSheet(button.dataset.sheetPhoto); });
   if (page === 'export') { const back = $('#main [data-export-back]'); if (back) back.onclick = () => navigate(exportParent); }
-  if (page === 'settings') { const update = $('#main [data-update-app]'); if (update) update.onclick = updateApp; bindServerSettings(); }
+  if (page === 'settings') {
+    const update = $('#main [data-update-app]'); if (update) update.onclick = updateApp;
+    bindServerSettings();
+    const toggle = $('#main [data-diagnose-toggle]');
+    if (toggle) toggle.onclick = () => {
+      const on = toggle.getAttribute('aria-pressed') !== 'true';
+      setDiagnose(on);
+      toggle.setAttribute('aria-pressed', String(on));
+      toggle.textContent = on ? 'Diagnoseprotokoll schreiben: ein' : 'Diagnoseprotokoll schreiben: aus';
+      $('#main [data-diagnose-place]').hidden = !on;
+    };
+  }
 }
 
 // Büro-Server-Adresse: nur beim Tippen auf «Speichern» prüfen und ablegen (kein Neuzeichnen beim Tippen).
@@ -497,7 +519,7 @@ function buildViews(room) {
   if (page === 'dashboard') return { dashboard: dashboardSummary() };
   if (page === 'theta') return { theta: { status: thetaStatus, camera: theta.state === 'connected' ? theta.camera : null, native: !!directExport } };
   if (page === 'export') return { exportPage: { status: exportStatus, direct: !!directExport, backLabel: exportParent === 'captures' ? 'Aufnahmen' : exportParent === 'projects' ? 'Projekte' : 'Dashboard' } };
-  if (page === 'settings') return { settings: { version: VERSION, build: BUILD, native: !!directExport, offline: offlineStatus, update: !!waitingWorker, server: officeServer() } };
+  if (page === 'settings') return { settings: { version: VERSION, build: BUILD, native: !!directExport, diagnose: diagnoseWanted(), offline: offlineStatus, update: !!waitingWorker, server: officeServer() } };
   if (page === 'projects') {
     const trashed = trashedSet(), detached = workspace.projects.find(project => project.id === detachedId);
     const names = [...new Set((detached?.rooms ?? []).filter(entry => entry.photoIds.some(id => !trashed.has(id))).map(entry => entry.name))]
@@ -967,7 +989,10 @@ function openProject(id) {
 // (bzw. ohne Projekt) vorbelegen – Wunsch des Nutzers statt Android-Leerformular.
 function resetCapture(id, { legacyName = null, parent = 'dashboard' } = {}) {
   const draft = captureDraft(id);
-  capture = { projectId: id, legacyName, parent, roomName: legacyName ?? draft.roomName, fields: draft.fields, more: false, status: CAPTURE_READY };
+  // Ein über eine Raum-Marke gewählter Name gilt in dieser Sitzung weiter (gespeichert wird der Stand erst mit der Aufnahme).
+  const chosen = id ? chosenRooms.get(id) : null;
+  capture = { projectId: id, legacyName, parent, roomName: legacyName ?? chosen ?? draft.roomName, fields: draft.fields, more: false,
+    status: legacyName == null && chosen ? `Raum «${chosen}» gewählt.` : CAPTURE_READY };
   captureCardStatus.clear(); captureEditing.clear();
   if (id) { projectId = id; roomId = undefined; }
   keepProject(id); // offenes Plan-Dokument eines anderen Projekts freigeben
@@ -1095,6 +1120,7 @@ function shootCapture() {
       const next = structuredClone(workspace), room = captureRoom(next, prepared);
       // Formularstand dieser Aufnahme als Vorbelegung fürs nächste Öffnen (je Projekt bzw. ohne Projekt).
       next.captureDrafts[draftKey(prepared.projectId)] = { roomName: capture.roomName, fields: [...capture.fields] };
+      if (prepared.projectId) chosenRooms.delete(prepared.projectId);
       const now = Date.now(), capturedAt = new Date(now).toISOString();
       // Dateiname wie Android: theta_<Zeitstempel in ms>.jpg
       const photo = { id: uid(), name: `theta_${now}.jpg`, type: file.type || 'image/jpeg', size: file.size, data: file,
@@ -1221,7 +1247,7 @@ function bindCapture(entries, token) {
   // Eingaben nur im Zustand ablegen, nie neu zeichnen. Der Raumname ist nur das Ziel der nächsten Aufnahme
   // und ändert keine anderen Felder (Wunsch des Nutzers, abweichend von Android).
   const roomInput = main.querySelector('#capture-room');
-  roomInput.addEventListener('input', () => { capture.roomName = roomInput.value; });
+  roomInput.addEventListener('input', () => { capture.roomName = roomInput.value; if (capture.projectId) chosenRooms.delete(capture.projectId); });
   for (const input of fieldInputs) input.addEventListener('input', () => {
     capture.fields[Number(input.dataset.captureField)] = input.value;
   });
@@ -1619,8 +1645,11 @@ function updateApp() {
 }
 addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
 
-// Diagnoseprotokoll wie Android (Ausmass_Diagnose_V<Version>_<Zeit>.txt), nur in der iPad-Hülle.
+// Diagnoseprotokoll wie Android (Ausmass_Diagnose_V<Version>_<Zeit>.txt), nur in der iPad-Hülle und nur auf Wunsch
+// (Schalter unter «Einstellungen / Diagnose», lokal gemerkt). Ausgeschaltet schreibt diagnose() nichts.
+const DIAGNOSE_KEY = 'ausmass-diagnose';
 let diagnosePath = null, diagnoseQueue = Promise.resolve();
+const diagnoseWanted = () => { try { return localStorage.getItem(DIAGNOSE_KEY) === '1'; } catch { return false; } };
 function diagnose(message) {
   if (!directExport || !diagnosePath) return;
   const two = n => String(n).padStart(2, '0'), now = new Date();
@@ -1629,15 +1658,20 @@ function diagnose(message) {
   diagnoseQueue = diagnoseQueue.then(() => directExport.write(path, toBase64(new TextEncoder().encode(line)), true)).catch(() => {});
 }
 function startDiagnose() {
-  if (!directExport) return;
+  diagnosePath = null;
+  if (!directExport || !diagnoseWanted()) return;
   const two = n => String(n).padStart(2, '0'), now = new Date();
   const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
-  diagnosePath = `Ausmass/Ausmass_Diagnose_V${VERSION.replace(' (iPad)', '-iPad')}_${stamp}.txt`;
+  diagnosePath = `Ausmass/${DIAGNOSE_FOLDER}/Ausmass_Diagnose_V${VERSION.replace(' (iPad)', '-iPad')}_${stamp}.txt`;
   const path = diagnosePath, first = `Fassung vom ${BUILD}\n`;
   diagnoseQueue = diagnoseQueue.then(() => directExport.write(path, toBase64(new TextEncoder().encode(first)), true)).catch(() => {});
   diagnose('APPLICATION START V' + VERSION);
 }
-
+// Schalter: einschalten beginnt sofort eine neue Datei, ausschalten beendet das Schreiben.
+function setDiagnose(on) {
+  try { if (on) localStorage.setItem(DIAGNOSE_KEY, '1'); else localStorage.removeItem(DIAGNOSE_KEY); } catch { /* unkritisch */ }
+  startDiagnose();
+}
 async function start() {
   startDiagnose();
   try {

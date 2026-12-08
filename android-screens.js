@@ -175,7 +175,9 @@ function exportScreen(view) {
 function settingsScreen(view) {
   return `${sectionHeader('Einstellungen / Diagnose')}<p>Ausmass · Version ${escape(view.version)}</p>
     <p data-build>Fassung vom ${escape(view.build)}</p>
-    ${view.native ? '<p>Diagnoseprotokolle: «Dateien» › «Ausmass Komplett» › «Ausmass»</p>' : ''}
+    ${view.native ? `<div class="editor-actions"><button type="button" class="secondary-button" data-diagnose-toggle aria-pressed="${view.diagnose}">Diagnoseprotokoll schreiben: ${view.diagnose ? 'ein' : 'aus'}</button></div>
+    <p class="help-text">Nur einschalten, wenn bei einem Fehler danach gefragt wird.</p>
+    <p data-diagnose-place ${view.diagnose ? '' : 'hidden'}>Diagnoseprotokolle: «Dateien» › «Ausmass Komplett» › «Ausmass» › «Diagnose»</p>` : ''}
     <p>Einzelne Originalbilder lassen sich in der Galerie oder im 360° Viewer exportieren. Den Speicherort wählst du beim Export.</p>
     <div class="editor-actions"><button type="button" class="text-button" data-backup>Sichern & wiederherstellen</button>${view.native ? '' : '<button type="button" class="text-button" data-help>Auf dem iPad installieren</button>'}${view.update ? '<button type="button" class="text-button" data-update-app>Update laden</button>' : ''}</div>
     <p class="help-text" data-offline-status>${escape(view.offline)}</p>
