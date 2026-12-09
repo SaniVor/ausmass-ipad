@@ -206,6 +206,14 @@ export const serverFolders = bridge ? {
   photo: (key, token, path) => bridge.postMessage({ cmd: 'exportPhotoAt', key, token, path })
 } : null;
 
+// Selbst-Aktualisierung der Web-Schicht (Hülle ab Fassung 30): Laden nur nativ von der fest hinterlegten Adresse.
+export const webShell = bridge ? {
+  info: () => bridge.postMessage({ cmd: 'webInfo' }),
+  update: () => bridge.postMessage({ cmd: 'updateWeb' }),
+  ready: build => bridge.postMessage({ cmd: 'webReady', build }),
+  reset: () => bridge.postMessage({ cmd: 'resetWeb' })
+} : null;
+
 // Direkter Export in den Dokumente-Ordner der App (nur in der iPad-Hülle).
 export const directExport = bridge ? {
   photo: (token, path) => bridge.postMessage({ cmd: 'exportPhoto', token, path }),

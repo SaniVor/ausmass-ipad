@@ -1,0 +1,130 @@
+{
+ "build": "09.12.2026 · 30",
+ "files": [
+  {
+   "path": "android-screens.js",
+   "size": 28213,
+   "sha256": "f7dc241b145f449283b1fd99dcfe27809520a64c255a20722687e4d885b2d29a"
+  },
+  {
+   "path": "app.js",
+   "size": 121522,
+   "sha256": "1ca5912f519b5cc87e1fbbc498ad401a51ed9ea1da79a2d0b990af042d8dcc82"
+  },
+  {
+   "path": "core.js",
+   "size": 26269,
+   "sha256": "3cfe8e0afbaceadf118f138ba2a74290165f4326b15c0f19795c9355772221d1"
+  },
+  {
+   "path": "db.js",
+   "size": 7365,
+   "sha256": "4c47d86367c8e93d8565d59d57064f5e3de4b8b7b8fcea903874454471075cb0"
+  },
+  {
+   "path": "icon.svg",
+   "size": 372,
+   "sha256": "a4b16b1e39066ab18d370ae63745413e93a91b2dca423d5552ff076029893c8e"
+  },
+  {
+   "path": "icons/apple-touch-icon.png",
+   "size": 1930,
+   "sha256": "630c6e46646759970c9efb512a766e679d3ea49634356ca8c44ec61915a86e91"
+  },
+  {
+   "path": "icons/icon-192.png",
+   "size": 2027,
+   "sha256": "6516435c7e0d22bb593a7dbe0bd0d59cb3855888d78b5c12f7eb3928ac457fa9"
+  },
+  {
+   "path": "icons/icon-512.png",
+   "size": 6102,
+   "sha256": "a06c914dfe7320468a16daabb5503edc6172df54ccf1afd7ee9dc26f34dd2bef"
+  },
+  {
+   "path": "index.html",
+   "size": 4659,
+   "sha256": "8daf804b02ceaa085409cd61003959d5c1b4f79b1c47cbaceb9ec0a137ec55ec"
+  },
+  {
+   "path": "lib/README.txt",
+   "size": 1375,
+   "sha256": "7d3b56b8e7723656fadcd736a33a618ace4338ed774ac9de19054dc643625fc5"
+  },
+  {
+   "path": "lib/pdf-lib-1.17.1/LICENSE.md",
+   "size": 1070,
+   "sha256": "f2c9fc00fdb66eb99ac156ba52d734af66d8d309f65753ae809ad34ee2883bcb"
+  },
+  {
+   "path": "lib/pdf-lib-1.17.1/pdf-lib.esm.min.js",
+   "size": 523417,
+   "sha256": "72c052d97b4d5d9fa6cdbdcb7ad709f03d4ddb1122390cb3afeba4d88651d969"
+  },
+  {
+   "path": "lib/pdfjs-4.10.38/LICENSE",
+   "size": 10174,
+   "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+  },
+  {
+   "path": "lib/pdfjs-4.10.38/pdf.min.mjs",
+   "size": 398237,
+   "sha256": "44ec6f011027ee77791386b66c14876a5fc29e20bf0433c07c6726fff7212b72"
+  },
+  {
+   "path": "lib/pdfjs-4.10.38/pdf.worker.min.mjs",
+   "size": 1417586,
+   "sha256": "bd88805178a26c729db8c0107a5b630cb900ec070f4d8c7529a3e45530afd41d"
+  },
+  {
+   "path": "manifest.webmanifest",
+   "size": 462,
+   "sha256": "bca707085b099012760ac908e4900e9a760d85bb748b6ce2adad75bcb0fcb7e6"
+  },
+  {
+   "path": "organisation.js",
+   "size": 4308,
+   "sha256": "3834f2cf81bcd5adce7614213c01340977a068d1b1fc38c5054924ff955d6ca5"
+  },
+  {
+   "path": "panorama.js",
+   "size": 8735,
+   "sha256": "8eee5278b7d3bb71b44e936a8734dc9e536b5f0eacb37ae30b6c8687bb46a74f"
+  },
+  {
+   "path": "photo-viewer.js",
+   "size": 1433,
+   "sha256": "51332d65b0b94e5229edf4256e4c27d8b3f8ef96801ee84777fed523d30a61e2"
+  },
+  {
+   "path": "plans.js",
+   "size": 102366,
+   "sha256": "16ad760f4fc66b21a4d4bee70acb5c10323d6814f42c975318ae75c97ba09996"
+  },
+  {
+   "path": "server-export.js",
+   "size": 12524,
+   "sha256": "53ea438aced8746aa6e142fba35bf1478c4c686132c3e4c8e51c12cadc4ce545"
+  },
+  {
+   "path": "styles.css",
+   "size": 31208,
+   "sha256": "dca170563cb7124e315738be9d45579680812ec6c706bbb33c11acf569837e7d"
+  },
+  {
+   "path": "sw.js",
+   "size": 3831,
+   "sha256": "cd361f14297b872754ff796738b9dbfc512bc8065eaa3f78ccb75ae436dab46b"
+  },
+  {
+   "path": "theta.js",
+   "size": 12228,
+   "sha256": "c07eb5cd6ce3982cfd56004b560e2b6229198b5c191338a0121d7f1343fcb87c"
+  },
+  {
+   "path": "zip.js",
+   "size": 4974,
+   "sha256": "64d82dd8b405c9e397aedc5659d19248b1dbfe0d028c266d3c67c7fbcaf02858"
+  }
+ ]
+}

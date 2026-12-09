@@ -6,7 +6,7 @@ import { makeZip, readZip } from './zip.js';
 import { mountViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
 import { renderAndroidScreen, CAPTURE_LABELS, galleryCountText, galleryEmptyText } from './android-screens.js';
-import { cameraStatus, takePicture, releasePhoto, directExport, pickNativeFiles, serverFolders } from './theta.js';
+import { cameraStatus, takePicture, releasePhoto, directExport, pickNativeFiles, serverFolders, webShell } from './theta.js';
 import { folderSupport, subfolder, normalizeSubfolder, saveSubfolder, subfolderText, rootState, projectTarget, makeRouter, targetKey, deliver, invalidateTargets, STANDARD,
   directory, directoryStats, refreshDirectory, refreshDirectoryIfDue, searchDirectory, matchProject, splitObject, normalize } from './server-export.js';
 
@@ -240,6 +240,7 @@ function render() {
     const update = $('#main [data-update-app]'); if (update) update.onclick = updateApp;
     bindServerSettings();
     bindFolderSettings();
+    bindWebUpdate();
     const toggle = $('#main [data-diagnose-toggle]');
     if (toggle) toggle.onclick = () => {
       const on = toggle.getAttribute('aria-pressed') !== 'true';
@@ -554,6 +555,84 @@ setInterval(async () => {
   if (!folderSupported || busy || catchingUp || document.visibilityState !== 'visible' || !db) return;
   try { const { total } = await outstanding(); if (total) catchUp(true); } catch (error) { console.error(error); }
 }, TRANSFER_CHECK_MS);
+// ---------- Selbst-Aktualisierung der Web-Schicht (Hülle ab Fassung 30) ----------
+// Die Hülle lädt geänderte Dateien nativ von der fest hinterlegten Adresse und prüft sie; die Web-Seite meldet beim
+// Start mit «webReady», dass sie läuft (sonst fällt die Hülle auf die vorherige Fassung zurück).
+const UPDATE_SOURCE = 'https://sanivor.github.io/ausmass-ipad/update.json';
+let webSupported = false;
+const updateAvailable = () => { try { const build = localStorage.getItem('ausmass-update-verfuegbar'); return build && build !== BUILD ? build : ''; } catch { return ''; } };
+function confirmWebLayer() {
+  if (!webShell) return;
+  webShell.ready(BUILD).then(answer => {
+    webSupported = true;
+    if (answer?.notice) notify(answer.notice, true);
+    if (page === 'settings' && !busy) render();
+    setTimeout(checkForUpdate, 10000);
+  }).catch(() => { webSupported = false; });
+}
+// Höchstens einmal täglich still prüfen, ob eine neuere Fassung bereitliegt (ohne Internet bzw. im Kamera-WLAN: nichts).
+async function checkForUpdate() {
+  if (!webSupported || !navigator.onLine) return;
+  try {
+    const last = Number(localStorage.getItem('ausmass-update-pruefung') || 0);
+    if (Date.now() - last < 24 * 3600 * 1000) return;
+    const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 8000);
+    const response = await fetch(UPDATE_SOURCE, { cache: 'no-store', signal: abort.signal }).finally(() => clearTimeout(timer));
+    if (!response.ok) return;
+    const { build } = await response.json();
+    localStorage.setItem('ausmass-update-pruefung', String(Date.now()));
+    if (typeof build !== 'string' || !build || build === BUILD) { localStorage.removeItem('ausmass-update-verfuegbar'); return; }
+    localStorage.setItem('ausmass-update-verfuegbar', build);
+    if (localStorage.getItem('ausmass-update-gemeldet') !== build) {
+      localStorage.setItem('ausmass-update-gemeldet', build);
+      notify('Neue Fassung verfügbar – unter Einstellungen laden.');
+    }
+  } catch { /* offline oder Kamera-WLAN: still */ }
+}
+function bindWebUpdate() {
+  const button = $('#main [data-web-update]');
+  if (!button) return;
+  const reset = $('#main [data-web-reset]'), status = $('#main [data-web-status]');
+  const show = text => { status.textContent = text; status.hidden = !text; };
+  webShell.info().then(info => { if (reset.isConnected) reset.hidden = !!info?.builtIn; }).catch(() => {});
+  button.onclick = () => {
+    if (busy) return;
+    show('Neue Fassung wird geladen …');
+    run(async () => {
+      try {
+        const answer = await webShell.update();
+        if (answer?.current || !answer?.changed) { show('Diese Fassung ist aktuell.'); localStorage.removeItem('ausmass-update-verfuegbar'); return; }
+        show(`Fassung ${answer.build} geladen – App wird neu gestartet.`);
+        await prepareRestart();
+        setTimeout(() => location.reload(), 1200);
+      } catch (error) { show(error?.message || 'Die neue Fassung konnte nicht geladen werden.'); }
+    });
+  };
+  reset.onclick = () => {
+    if (busy) return;
+    run(async () => {
+      try { await webShell.reset(); show('Die eingebaute Fassung wird verwendet – App wird neu gestartet.'); await prepareRestart(); setTimeout(() => location.reload(), 1200); }
+      catch (error) { show(error?.message || 'Das hat nicht geklappt.'); }
+    });
+  };
+}
+// Vor dem Neuladen: Formularstand der Aufnahmeseite für diese Sitzung merken (Notizen sichert plans.js beim Verlassen der Seite).
+async function prepareRestart() {
+  try {
+    if (capture.projectId) sessionStorage.setItem('ausmass-neustart', JSON.stringify({ projectId: capture.projectId, roomName: capture.roomName, fields: capture.fields }));
+  } catch { /* unkritisch */ }
+}
+function restoreAfterUpdate(id) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('ausmass-neustart') || 'null');
+    if (!saved || saved.projectId !== id) return;
+    sessionStorage.removeItem('ausmass-neustart');
+    chosenRooms.set(id, saved.roomName);
+    pendingFields.set(id, saved.fields);
+  } catch { /* unkritisch */ }
+}
+const pendingFields = new Map();
+const takePendingFields = id => { const fields = pendingFields.get(id); pendingFields.delete(id); return fields; };
 // Büro-Server-Adresse: nur beim Tippen auf «Speichern» prüfen und ablegen (kein Neuzeichnen beim Tippen).
 function bindServerSettings() {
   const input = $('#server-address'), error = $('#main [data-server-error]'), status = $('#main [data-server-status]'), connect = $('#main [data-server-connect]');
@@ -830,7 +909,7 @@ function buildViews(room) {
   if (page === 'dashboard') return { dashboard: dashboardSummary() };
   if (page === 'theta') return { theta: { status: thetaStatus, camera: theta.state === 'connected' ? theta.camera : null, native: !!directExport } };
   if (page === 'export') return { exportPage: { status: exportStatus, direct: !!directExport, folders: folderSupported, backLabel: exportParent === 'captures' ? 'Aufnahmen' : exportParent === 'projects' ? 'Projekte' : 'Dashboard' } };
-  if (page === 'settings') return { settings: { version: VERSION, build: BUILD, native: !!directExport, diagnose: diagnoseWanted(), offline: offlineStatus, update: !!waitingWorker, server: officeServer(), folders: folderSupported ? { sub: subfolderText(subfolder()), subLabel: subfolder().split('/').filter(Boolean).join(' › ') || 'Objektordner', directory: directoryText(directoryStats(directory())) } : null } };
+  if (page === 'settings') return { settings: { version: VERSION, build: BUILD, native: !!directExport, diagnose: diagnoseWanted(), web: webSupported ? { available: updateAvailable() } : null, offline: offlineStatus, update: !!waitingWorker, server: officeServer(), folders: folderSupported ? { sub: subfolderText(subfolder()), subLabel: subfolder().split('/').filter(Boolean).join(' › ') || 'Objektordner', directory: directoryText(directoryStats(directory())) } : null } };
   if (page === 'projects') {
     const trashed = trashedSet(), detached = workspace.projects.find(project => project.id === detachedId);
     const names = [...new Set((detached?.rooms ?? []).filter(entry => entry.photoIds.some(id => !trashed.has(id))).map(entry => entry.name))]
@@ -1303,9 +1382,10 @@ function openProject(id) {
 // (bzw. ohne Projekt) vorbelegen – Wunsch des Nutzers statt Android-Leerformular.
 function resetCapture(id, { legacyName = null, parent = 'dashboard' } = {}) {
   const draft = captureDraft(id);
+  if (id) restoreAfterUpdate(id);
   // Ein über eine Raum-Marke gewählter Name gilt in dieser Sitzung weiter (gespeichert wird der Stand erst mit der Aufnahme).
   const chosen = id ? chosenRooms.get(id) : null;
-  capture = { projectId: id, legacyName, parent, roomName: legacyName ?? chosen ?? draft.roomName, fields: draft.fields, more: false,
+  capture = { projectId: id, legacyName, parent, roomName: legacyName ?? chosen ?? draft.roomName, fields: (id && takePendingFields(id)) || draft.fields, more: false,
     status: legacyName == null && chosen ? `Raum «${chosen}» gewählt.` : CAPTURE_READY };
   captureCardStatus.clear(); captureEditing.clear();
   if (id) { projectId = id; roomId = undefined; }
@@ -2088,5 +2168,6 @@ async function start() {
   // Kundenordner: Bedienelemente erst nach der Prüfung der Hülle; danach im Hintergrund nachtragen.
   folderSupport().then(ok => { if (ok && !busy && ['settings', 'export', 'projects'].includes(page) && !viewer && !sheet) render(); });
   setTimeout(() => catchUp(), 5000);
+  confirmWebLayer();
 }
 start();

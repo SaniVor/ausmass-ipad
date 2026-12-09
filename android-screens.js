@@ -175,6 +175,9 @@ function exportScreen(view) {
 function settingsScreen(view) {
   return `${sectionHeader('Einstellungen / Diagnose')}<p>Ausmass · Version ${escape(view.version)}</p>
     <p data-build>Fassung vom ${escape(view.build)}</p>
+    ${view.web ? `<p class="help-text" data-web-available ${view.web.available ? '' : 'hidden'}>Neue Fassung verfügbar${view.web.available ? ': ' + escape(view.web.available) : ''}</p>
+    <div class="editor-actions"><button type="button" class="secondary-button" data-web-update>Update laden</button><button type="button" class="text-button" data-web-reset hidden>Eingebaute Fassung verwenden</button></div>
+    <p class="help-text" data-web-status hidden></p>` : ''}
     ${view.native ? `<div class="editor-actions"><button type="button" class="secondary-button" data-diagnose-toggle aria-pressed="${view.diagnose}">Diagnoseprotokoll schreiben: ${view.diagnose ? 'ein' : 'aus'}</button></div>
     <p class="help-text">Nur einschalten, wenn bei einem Fehler danach gefragt wird.</p>
     <p data-diagnose-place ${view.diagnose ? '' : 'hidden'}>Diagnoseprotokolle: «Dateien» › «Ausmass Komplett» › «Ausmass» › «Diagnose»</p>` : ''}
