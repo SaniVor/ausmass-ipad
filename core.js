@@ -1,7 +1,7 @@
 export const SCHEMA = 3;
 // Fassung: Datum des Baus · Cache-Nummer. Bei JEDER Änderung zusammen mit CACHE in sw.js hochzählen
 // (Nummer = Nummer in 'ausmass-shell-vNN', Datum = Tag der Änderung).
-export const BUILD = '08.12.2026 · 28';
+export const BUILD = '09.12.2026 · 29';
 export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {}, plans: [] });
 export const uid = () => crypto.randomUUID();
 
@@ -253,6 +253,8 @@ function projectFolderMap(workspace) {
   projectFolders.set(DETACHED_ID, NO_PROJECT_FOLDER);
   return projectFolders;
 }
+// Projektordner je Projekt-Kennung (für die Weiterleitung in Kundenordner).
+export const projectFolderNames = workspace => projectFolderMap(workspace);
 export const PLAN_FOLDER = 'PDF';
 // Diagnoseprotokolle (nur auf Wunsch) unter «Ausmass/Diagnose»; ein Projekt «Diagnose» erhält « (2)».
 export const DIAGNOSE_FOLDER = 'Diagnose';

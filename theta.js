@@ -193,6 +193,18 @@ export async function pickNativeFiles(key) {
   return files;
 }
 
+// Kundenordner auf dem Büro-Server (nur Hüllen ab Fassung 29; ältere antworten «Unbekannter Befehl.»).
+// Schlüssel «root» (Kundenstamm) bzw. «project.<Kennung>»; Pfade relativ zum gewählten Ordner.
+export const serverFolders = bridge ? {
+  info: key => bridge.postMessage({ cmd: 'folderInfo', key }),
+  pick: key => bridge.postMessage({ cmd: 'pickFolder', key }),
+  clear: key => bridge.postMessage({ cmd: 'clearFolder', key }),
+  list: (key, path) => bridge.postMessage(path ? { cmd: 'listFolders', key, path } : { cmd: 'listFolders', key }),
+  exists: (key, path) => bridge.postMessage({ cmd: 'existsAt', key, path }),
+  write: (key, path, base64, append) => bridge.postMessage({ cmd: 'writeFileAt', key, path, base64, append }),
+  photo: (key, token, path) => bridge.postMessage({ cmd: 'exportPhotoAt', key, token, path })
+} : null;
+
 // Direkter Export in den Dokumente-Ordner der App (nur in der iPad-Hülle).
 export const directExport = bridge ? {
   photo: (token, path) => bridge.postMessage({ cmd: 'exportPhoto', token, path }),

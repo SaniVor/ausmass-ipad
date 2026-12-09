@@ -168,7 +168,7 @@ function exportScreen(view) {
     : 'Neue Originalbilder und aktuelle Messdaten als ZIP-Datei speichern (Ordner Ausmass/<Projekt>/<Raum>/…). Nach dem Speichern den Export bestätigen.'.replace(/</g, '&lt;').replace(/>/g, '&gt;');
   return `${sectionHeader('Export', view.backLabel, 'data-export-back')}<p>${text}</p>
     <div class="editor-actions"><button type="button" id="export-incremental" class="primary-button">Neue Bilder + aktuelle Messdaten exportieren</button></div>
-    <p data-export-status ${view.status ? '' : 'hidden'}>${escape(view.status)}</p><p id="export-summary" role="status"></p><div id="export-result"></div>
+    <p data-export-status ${view.status ? '' : 'hidden'} style="white-space:pre-line">${escape(view.status)}</p>${view.folders ? '<div class="help-text" data-export-targets></div>' : ''}<p id="export-summary" role="status"></p><div id="export-result"></div>
     <div class="editor-actions"><button type="button" class="text-button" data-backup>Sichern & wiederherstellen</button></div>`;
 }
 
@@ -186,6 +186,14 @@ function settingsScreen(view) {
       <div class="android-field"><label for="server-address">Server-Adresse</label><input id="server-address" maxlength="300" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="smb://servername" value="${escape(view.server)}"></div>
       <p class="error" data-server-error role="alert" hidden></p><p class="help-text" data-server-status hidden></p>
       <div class="editor-actions"><button type="button" class="secondary-button" data-server-save>Speichern</button><button type="button" class="primary-button" data-server-connect ${view.server ? '' : 'hidden'}>Mit Büro-Server verbinden</button></div>
+      ${view.folders ? `<h3 class="sheet-subtitle">Export in den Kundenordner</h3>
+      <p class="help-text">Gibt es im Kundenstamm einen Ordner mit dem Namen des Projekts, schreibt der Export direkt dorthin. Ohne Verbindung bleibt alles auf dem iPad und wird später nachgetragen.</p>
+      <p data-root-status>Kundenstamm wird geprüft …</p>
+      <div class="editor-actions"><button type="button" class="secondary-button" data-root-pick>Kundenstamm wählen</button><button type="button" class="text-button" data-root-clear hidden>Standardort verwenden</button></div>
+      <div class="android-field"><label for="folder-sub">Unterordner im Objekt</label><input id="folder-sub" maxlength="300" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escape(view.folders.sub)}"></div>
+      <p class="error" data-sub-error role="alert" hidden></p><p class="help-text" data-sub-status hidden></p>
+      <div class="editor-actions"><button type="button" class="secondary-button" data-sub-save>Unterordner speichern</button></div>
+      <p class="help-text" data-folder-pending></p>` : ''}
     </section>`;
 }
 

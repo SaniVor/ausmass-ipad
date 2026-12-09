@@ -1810,9 +1810,10 @@ async function runRefresh() {
   const written = [];
   try {
     const known = new Set(ctx.getWorkspace().exportHistory);
-    const jobs = (await planJobs()).filter(job => job.marked && !known.has(job.key));
+    const jobs = [];
+    for (const job of await planJobs()) if (job.marked && !known.has(await ctx.exportKeyFor(job.key, job.path))) jobs.push(job);
     for (const job of jobs) {
-      try { await ctx.writeBlob(job.path, new Blob([await job.bytes()], { type: 'application/pdf' })); written.push(job.key); }
+      try { written.push(await ctx.writeBlobKeyed(job.path, new Blob([await job.bytes()], { type: 'application/pdf' }), job.key)); }
       catch (error) { console.error(error); ctx.notify(`Plan «${job.planName}»: ${error.message || 'Export fehlgeschlagen.'}`, true); }
     }
   } catch (error) { console.error(error); }
@@ -1825,8 +1826,8 @@ async function exportPlan(planId, { force = false } = {}) {
   const known = new Set(ctx.getWorkspace().exportHistory), written = [];
   let failure = '';
   for (const job of jobs) {
-    if (!force && known.has(job.key)) continue;
-    try { await ctx.writeBlob(job.path, new Blob([await job.bytes()], { type: 'application/pdf' })); written.push(job.key); }
+    if (!force && known.has(await ctx.exportKeyFor(job.key, job.path))) continue;
+    try { written.push(await ctx.writeBlobKeyed(job.path, new Blob([await job.bytes()], { type: 'application/pdf' }), job.key)); }
     catch (error) { console.error(error); failure = error.message || 'Export fehlgeschlagen.'; }
   }
   if (written.length) await ctx.rememberExports(written);
