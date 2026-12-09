@@ -1,7 +1,7 @@
 export const SCHEMA = 3;
 // Fassung: Datum des Baus · Cache-Nummer. Bei JEDER Änderung zusammen mit CACHE in sw.js hochzählen
 // (Nummer = Nummer in 'ausmass-shell-vNN', Datum = Tag der Änderung).
-export const BUILD = '09.12.2026 · 29';
+export const BUILD = '09.12.2026 · 30';
 export const emptyWorkspace = () => ({ schemaVersion: SCHEMA, revision: 0, projects: [], lastBackupAt: null, exportHistory: [], trashedPhotoIds: [], photoIndex: {}, photoMeasurements: {}, captureDrafts: {}, plans: [] });
 export const uid = () => crypto.randomUUID();
 
@@ -29,6 +29,25 @@ export function centimetres(value, allowZero = false) {
   return mm;
 }
 export const asCentimetres = mm => mm == null ? '' : String(mm / 10).replace('.', ',');
+
+// Projekt = Kunde + Objekt (ab Fassung 30, freiwillig): Kunde, Strasse und Nummer, PLZ, Ort und die genaue
+// Zuordnung zum Server (Kundenordner › Objektordner). Ältere Projekte haben diese Felder nicht.
+const folderPart = value => typeof value === 'string' && value.trim() && value.length <= 255 && !/[\\/]/.test(value) && value !== '.' && value !== '..';
+export function projectAddress(project) {
+  const result = {};
+  for (const key of ['customer', 'street', 'zip', 'city']) {
+    if (typeof project?.[key] === 'string' && project[key].trim()) result[key] = project[key].trim().slice(0, 200);
+  }
+  const path = project?.serverPath;
+  if (path && folderPart(path.customer) && folderPart(path.object)) result.serverPath = { customer: path.customer, object: path.object };
+  return result;
+}
+// Anzeigename «<Kunde> – <Strasse und Nummer>, <PLZ> <Ort>» (fehlende Teile weggelassen).
+export function projectTitle({ customer = '', street = '', zip = '', city = '' }) {
+  const place = [zip, city].map(part => part.trim()).filter(Boolean).join(' ');
+  const address = [street.trim(), place].filter(Boolean).join(', ');
+  return [customer.trim(), address].filter(Boolean).join(' – ');
+}
 
 export function validateWorkspace(input) {
   if (!input || ![1, 2, SCHEMA].includes(input.schemaVersion) || !Array.isArray(input.projects) || input.projects.length > 500) {
@@ -67,7 +86,7 @@ export function validateWorkspace(input) {
     projects: input.projects.map(project => {
       if (typeof project.name !== 'string' || !Array.isArray(project.rooms) || project.rooms.length > 5000) throw new Error('Ungültige Raumliste.');
       return {
-        id: id(project.id), name: name(project.name),
+        id: id(project.id), name: name(project.name), ...projectAddress(project),
         rooms: project.rooms.map(room => {
           if (typeof room.name !== 'string' || typeof room.note !== 'string' || room.note.length > 100000 || !Array.isArray(room.photoIds) || room.photoIds.length > 10000) {
             throw new Error('Ungültige Raumdaten.');

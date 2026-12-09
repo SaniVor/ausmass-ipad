@@ -224,7 +224,7 @@ export function connectOfficeServer() {
 async function pickFiles(projectId) {
   if (ctx.isBusy()) return;
   let files;
-  try { files = await ctx.pickNativeFiles(projectId); }
+  try { files = await ctx.pickNativeFiles(projectId, ctx.planStart?.(projectId)); }
   catch (error) { console.error(error); setListStatus(error.message || 'Das Dateifenster konnte nicht geöffnet werden.'); return; }
   if (files === null) { pickWithInput(projectId); return; }
   if (!files.length) return; // Abbruch im Dateifenster: still

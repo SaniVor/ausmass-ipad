@@ -187,12 +187,16 @@ function settingsScreen(view) {
       <p class="error" data-server-error role="alert" hidden></p><p class="help-text" data-server-status hidden></p>
       <div class="editor-actions"><button type="button" class="secondary-button" data-server-save>Speichern</button><button type="button" class="primary-button" data-server-connect ${view.server ? '' : 'hidden'}>Mit Büro-Server verbinden</button></div>
       ${view.folders ? `<h3 class="sheet-subtitle">Export in den Kundenordner</h3>
-      <p class="help-text">Gibt es im Kundenstamm einen Ordner mit dem Namen des Projekts, schreibt der Export direkt dorthin. Ohne Verbindung bleibt alles auf dem iPad und wird später nachgetragen.</p>
-      <p data-root-status>Kundenstamm wird geprüft …</p>
-      <div class="editor-actions"><button type="button" class="secondary-button" data-root-pick>Kundenstamm wählen</button><button type="button" class="text-button" data-root-clear hidden>Standardort verwenden</button></div>
-      <div class="android-field"><label for="folder-sub">Unterordner im Objekt</label><input id="folder-sub" maxlength="300" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escape(view.folders.sub)}"></div>
-      <p class="error" data-sub-error role="alert" hidden></p><p class="help-text" data-sub-status hidden></p>
-      <div class="editor-actions"><button type="button" class="secondary-button" data-sub-save>Unterordner speichern</button></div>
+      <p class="help-text">Projekte mit Kunde und Objekt werden automatisch in «Kunde › Objekt › ${escape(view.folders.subLabel)}» übertragen, sobald das iPad im Büronetz ist. Ohne Verbindung bleibt alles auf dem iPad und wird später nachgetragen.</p>
+      <p data-root-status>Hauptordner der Kunden wird geprüft …</p>
+      <p class="help-text">Der oberste Ordner, in dem die Ordner der Kunden liegen.</p>
+      <div class="editor-actions"><button type="button" class="secondary-button" data-root-pick>Hauptordner der Kunden wählen</button><button type="button" class="text-button" data-root-clear hidden>Standardort verwenden</button></div>
+      <p data-directory>${escape(view.folders.directory)}</p>
+      <div class="editor-actions"><button type="button" class="secondary-button" data-directory-refresh>Kundenliste aktualisieren</button></div>
+      <p>Unterordner im Objekt: <span data-sub-value>${escape(view.folders.sub || '(direkt im Objektordner)')}</span> <button type="button" class="text-button" data-sub-change>ändern</button></p>
+      <div data-sub-box hidden><div class="android-field"><label for="folder-sub">Unterordner im Objekt</label><input id="folder-sub" maxlength="300" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escape(view.folders.sub)}"></div>
+      <p class="error" data-sub-error role="alert" hidden></p>
+      <div class="editor-actions"><button type="button" class="secondary-button" data-sub-save>Unterordner speichern</button></div></div>
       <p class="help-text" data-folder-pending></p>` : ''}
     </section>`;
 }

@@ -1,6 +1,6 @@
-// Export in den Kundenordner auf dem Büro-Server (iPad-Hülle ab Fassung 29).
-// Je Projekt: von Hand verknüpfter Ordner, sonst ein gleichnamiger Objektordner im Kundenstamm, sonst der Standardort
-// «Ausmass/<Projekt>/…» im Dokumente-Ordner der App. Im Kundenstamm wird nie ein Ordner angelegt.
+// Export in den Kundenordner auf dem Büro-Server (iPad-Hülle ab Fassung 29, Kunde/Objekt ab Fassung 30).
+// Je Projekt: von Hand gewählter Ordner, sonst <Hauptordner>/<Kunde>/<Objekt>/<Unterordner>, sonst der Standardort
+// «Ausmass/<Projekt>/…» im Dokumente-Ordner der App. Kunden- und Objektordner legt die App nie an.
 // Einstellungen bleiben auf diesem Gerät (nicht in Sicherung oder Export).
 import { serverFolders, directExport } from './theta.js';
 import { folderName, NO_PROJECT_FOLDER } from './core.js';
@@ -35,50 +35,160 @@ export function saveSubfolder(value) {
 }
 export const subfolderText = value => value.replace(/\//g, '\\');
 
-const sameFolder = name => String(name).trim().replace(/\s+/g, ' ').toLocaleLowerCase('de-CH');
 async function info(key) {
   try { return await serverFolders.info(key); } catch { return { set: false, name: '', reachable: false }; }
 }
 
-// Kundenstamm und dessen Ordnerliste kurz zwischenspeichern (Server können langsam sein).
+// Hauptordner der Kunden kurz zwischenspeichern (Server können langsam sein).
 let cache = null;
 export function invalidateTargets() { cache = null; }
 async function freshCache() {
   if (cache && Date.now() - cache.at < 60000) return cache;
-  const root = await info('root');
-  let listing = null;
-  if (root.set && root.reachable) {
-    try { listing = (await serverFolders.list('root')).names ?? []; } catch { listing = null; }
-  }
-  cache = { at: Date.now(), root, listing, projects: new Map() };
+  cache = { at: Date.now(), root: await info('root'), projects: new Map() };
   return cache;
 }
 export async function rootState() {
   if (!(await folderSupport())) return null;
-  const { root, listing } = await freshCache();
-  return { ...root, folders: listing };
+  return (await freshCache()).root;
 }
 
-// Ziel eines Projekts (bei jedem Exportlauf frisch, höchstens eine Minute zwischengespeichert).
+// ---------- Verzeichnis der Kunden und Objekte (nur Namen, lokal auf dem Gerät, nicht in der Sicherung) ----------
+// Aufbau auf dem Server: <Hauptordner>/<Kunde>/<Objekt>/Elemente/Ausmass.
+const DIRECTORY_KEY = 'ausmass-kundenverzeichnis';
+let directoryCache;
+export function directory() {
+  if (directoryCache === undefined) {
+    try { directoryCache = JSON.parse(localStorage.getItem(DIRECTORY_KEY) || 'null'); } catch { directoryCache = null; }
+    if (directoryCache) prepareDirectory(directoryCache);
+  }
+  return directoryCache;
+}
+// Suchtexte einmal vorbereiten: je Objekt die normalisierten Wörter von Kunde und Objekt.
+function prepareDirectory(list) {
+  list.entries = [];
+  for (const [customer, objects] of list.customers) {
+    const customerKey = normalize(customer);
+    for (const object of objects) list.entries.push({ customer, object, customerKey, objectKey: normalize(object), words: normalize(`${customer} ${object}`).split(' ') });
+  }
+}
+export const directoryStats = list => list ? { customers: list.customers.length, objects: list.customers.reduce((sum, [, objects]) => sum + objects.length, 0), at: list.at } : null;
+
+// Einlesen: Hauptordner, dann je Kunde dessen Ordner (nacheinander; shouldStop() bricht ab, dann bleibt der alte Stand).
+let reading = null;
+export function refreshDirectory({ shouldStop = () => false } = {}) {
+  if (reading) return reading;
+  reading = (async () => {
+    const started = performance.now();
+    let calls = 1;
+    const customers = [];
+    const names = (await serverFolders.list('root')).names ?? [];
+    for (const customer of names) {
+      if (shouldStop()) return { stopped: true };
+      calls++;
+      let objects = [];
+      try { objects = (await serverFolders.list('root', customer)).names ?? []; } catch { objects = []; }
+      customers.push([customer, objects]);
+    }
+    const list = { at: new Date().toISOString(), customers };
+    try { localStorage.setItem(DIRECTORY_KEY, JSON.stringify(list)); } catch { /* zu gross: nur im Speicher */ }
+    prepareDirectory(list);
+    directoryCache = list;
+    return { ...directoryStats(list), calls, ms: Math.round(performance.now() - started) };
+  })();
+  reading.finally(() => { reading = null; }).catch(() => {});
+  return reading;
+}
+// Höchstens einmal täglich (bzw. beim ersten Mal) neu einlesen, wenn der Hauptordner erreichbar ist.
+export async function refreshDirectoryIfDue(options) {
+  if (!(await folderSupport())) return null;
+  const list = directory();
+  if (list && Date.now() - Date.parse(list.at) < 24 * 3600 * 1000) return null;
+  const root = await rootState();
+  if (!root?.set || !root.reachable) return null;
+  return refreshDirectory(options);
+}
+
+// Normalisierung für den Vergleich: klein, Satzzeichen , . ; entfernt, Bindestrich = Leerzeichen, «str»/«str.» = «strasse».
+export function normalize(text) {
+  return String(text ?? '').toLocaleLowerCase('de-CH').replace(/ß/g, 'ss').replace(/[,.;]/g, ' ').replace(/[-–]/g, ' ')
+    .replace(/str\b/g, 'strasse').replace(/\s+/g, ' ').trim();
+}
+const addressOf = project => [project.street, [project.zip, project.city].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+
+// Suche für die Vorschlagsliste: alle Wörter der Eingabe müssen Wortanfänge in Kunde oder Objekt sein.
+export function searchDirectory(query, limit = 30) {
+  const list = directory();
+  if (!list) return [];
+  const find = words => {
+    const result = [];
+    for (const entry of list.entries) {
+      if (words.every(word => entry.words.some(candidate => candidate.startsWith(word)))) {
+        result.push(entry);
+        if (result.length >= limit) break;
+      }
+    }
+    return result;
+  };
+  const words = normalize(query).split(' ').filter(Boolean);
+  const result = find(words);
+  if (result.length || words.length < 2) return result;
+  // Kein Treffer (z. B. alter Projektname als Suchtext): Wörter weglassen, die nirgends vorkommen.
+  const known = words.filter(word => list.entries.some(entry => entry.words.some(candidate => candidate.startsWith(word))));
+  return known.length && known.length < words.length ? find(known) : result;
+}
+
+// Zuordnung eines Projekts mit Kunde und Adresse: genau ein Objekt mit gleichem Kunden UND gleicher Adresse → exact;
+// sonst bis zu drei ähnliche Objekte (für den Hinweis «Kundenordner bestätigen»).
+export function matchProject(project) {
+  const list = directory();
+  if (!list || !project?.customer || !project.street) return { exact: null, similar: [] };
+  const customerKey = normalize(project.customer), objectKey = normalize(addressOf(project));
+  const exact = list.entries.filter(entry => entry.customerKey === customerKey && entry.objectKey === objectKey);
+  if (exact.length === 1) return { exact: { customer: exact[0].customer, object: exact[0].object }, similar: [] };
+  const wanted = new Set(normalize(`${project.customer} ${addressOf(project)}`).split(' '));
+  const scored = [];
+  for (const entry of list.entries) {
+    let shared = 0;
+    for (const word of new Set(entry.words)) if (wanted.has(word)) shared++;
+    const score = shared / (wanted.size + new Set(entry.words).size - shared);
+    if (score >= 0.34) scored.push({ score, customer: entry.customer, object: entry.object });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return { exact: null, similar: scored.slice(0, 3).map(({ customer, object }) => ({ customer, object })) };
+}
+
+// Objektordnername zerlegen: letzter Komma-Teil «PLZ Ort», davor «Strasse und Nummer»; sonst alles als Strasse.
+export function splitObject(object) {
+  const parts = String(object).split(',');
+  const tail = parts.length > 1 ? parts[parts.length - 1].trim() : '';
+  const match = /^(\d{4,5})\s+(.+)$/.exec(tail);
+  return match ? { street: parts.slice(0, -1).join(',').trim(), zip: match[1], city: match[2].trim() } : { street: String(object).trim(), zip: '', city: '' };
+}
+
+// Ziel eines Projekts (bei jedem Exportlauf frisch, höchstens eine Minute zwischengespeichert):
+// von Hand gewählter Ordner, sonst Hauptordner/<Kunde>/<Objekt>/<Unterordner>, wenn der Objektordner existiert, sonst Standardort.
 export async function projectTarget(project) {
   if (!project || !(await folderSupport())) return STANDARD;
   const state = await freshCache();
   if (state.projects.has(project.id)) return state.projects.get(project.id);
   const sub = subfolder(), linked = await info(`project.${project.id}`);
-  let target;
+  let target = STANDARD;
   if (linked.set && linked.reachable) {
-    target = { kind: 'project', key: `project.${project.id}`, base: sub, id: `project.${project.id}:${sub}`, folder: linked.name, label: `Kundenordner «${linked.name}»` };
-  } else if (state.root.set && state.root.reachable && state.listing) {
-    const matches = state.listing.filter(name => sameFolder(name) === sameFolder(project.name));
-    target = matches.length === 1
-      ? { kind: 'root', key: 'root', base: [matches[0], sub].filter(Boolean).join('/'), id: `root:${matches[0]}:${sub}`, folder: matches[0], label: `Kundenordner «${matches[0]}»` }
-      : { ...STANDARD, missing: !linked.set, unreachable: linked.set };
-  } else {
-    target = { ...STANDARD, unreachable: linked.set || state.root.set };
-  }
+    target = { kind: 'project', key: `project.${project.id}`, base: sub, id: `project.${project.id}:${sub}`, folder: linked.name, label: `${linked.name} › ${subfolderLabel(sub)}`, short: linked.name };
+  } else if (project.serverPath) {
+    const { customer, object } = project.serverPath;
+    let exists = false;
+    if (state.root.set && state.root.reachable) {
+      try { exists = (await serverFolders.exists('root', `${customer}/${object}`)).directory; } catch { exists = false; }
+    }
+    target = exists
+      ? { kind: 'root', key: 'root', base: [customer, object, sub].filter(Boolean).join('/'), id: `obj:${customer}/${object}:${sub}`, label: `${customer} › ${object} › ${subfolderLabel(sub)}`, short: `${customer} › ${object}` }
+      : { ...STANDARD, unreachable: true };
+  } else if (linked.set) target = { ...STANDARD, unreachable: true };
   state.projects.set(project.id, target);
   return target;
 }
+const subfolderLabel = sub => sub ? sub.split('/').join(' › ') : '';
 
 // Weiterleitung für einen Lauf: «Ausmass/<Projektordner>/<Rest>» → Ziel des Projekts (Rest bleibt gleich aufgebaut).
 // folders: Projekt-Kennung → Projektordner (core.projectFolderNames).

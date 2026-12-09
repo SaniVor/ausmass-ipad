@@ -1,5 +1,5 @@
 import { emptyWorkspace, uid, name, asCentimetres, newRoom, roomIn, validateBackup, cleanMeasurement, emptyMeasurement, hasCameraValues, hasMeasurementValues, planExport, exportPlace,
-  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths, BUILD, DIAGNOSE_FOLDER, projectFolderNames } from './core.js';
+  measurementJson, cameraJson, secondaryName, MEASUREMENT_LENGTHS, NEUTRAL_DRAFT, planExportPaths, BUILD, DIAGNOSE_FOLDER, projectFolderNames, projectTitle } from './core.js';
 import { openDatabase, loadWorkspace, writeWorkspace as storeWorkspace, getPhoto, getPlanData, getNotes, putNotes, getExportPreview, putExportPreview } from './db.js';
 import { initPlans, openPlans, openPlanQuick, keepProject, renderPlansPage, planJobs, refreshMarkedPlans, officeServer, saveOfficeServer, normalizeServer, connectOfficeServer } from './plans.js';
 import { makeZip, readZip } from './zip.js';
@@ -7,7 +7,8 @@ import { mountViewer } from './photo-viewer.js';
 import { detachedId, trashId, isUserProject, systemProject, sameName, locatePhoto, assignPhotosByName, movePhotoToLegacyName, pruneDetached, forgetPhoto } from './organisation.js';
 import { renderAndroidScreen, CAPTURE_LABELS, galleryCountText, galleryEmptyText } from './android-screens.js';
 import { cameraStatus, takePicture, releasePhoto, directExport, pickNativeFiles, serverFolders } from './theta.js';
-import { folderSupport, subfolder, normalizeSubfolder, saveSubfolder, subfolderText, rootState, projectTarget, makeRouter, targetKey, deliver, invalidateTargets, STANDARD } from './server-export.js';
+import { folderSupport, subfolder, normalizeSubfolder, saveSubfolder, subfolderText, rootState, projectTarget, makeRouter, targetKey, deliver, invalidateTargets, STANDARD,
+  directory, directoryStats, refreshDirectory, refreshDirectoryIfDue, searchDirectory, matchProject, splitObject, normalize } from './server-export.js';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -111,6 +112,8 @@ initPlans({
   isBusy: () => busy, render: () => render(), navigate: next => navigate(next),
   showPage: next => { viewer = null; sheet = null; page = next; render(); window.scrollTo(0, 0); },
   writeBlob: (path, blob) => writeBlob(path, blob), rememberExports: keys => rememberExportsWhenIdle(keys),
+  // «PDF hinzufügen» öffnet im Objektordner «Elemente/Ausführungspläne» des zugeordneten Kundenordners.
+  planStart: id => { const path = userProjects().find(project => project.id === id)?.serverPath; return folderSupported && path ? { startKey: 'root', startPath: `${path.customer}/${path.object}/Elemente/Ausführungspläne` } : null; },
   // Exportverlauf je Ziel (Kundenordner oder Standardort): Schlüssel für den aktuellen Zielort bzw. nach dem Schreiben.
   exportKeyFor: async (key, path) => targetKey(key, (await currentRouter()).resolve(path)),
   writeBlobKeyed: async (path, blob, key) => targetKey(key, await writeBlob(path, blob)),
@@ -248,115 +251,132 @@ function render() {
   }
 }
 
-// ---------- Kundenordner auf dem Büro-Server (Hülle ab Fassung 29) ----------
+// ---------- Kundenordner auf dem Büro-Server (Hülle ab Fassung 29; Kunde und Objekt ab Fassung 30) ----------
 
 let folderSupported = false;
-folderSupport().then(ok => { folderSupported = ok; });
+folderSupport().then(ok => {
+  folderSupported = ok;
+  // Kundenliste im Hintergrund: beim ersten Mal, danach höchstens täglich (nur wenn der Hauptordner erreichbar ist).
+  if (ok) setTimeout(() => refreshDirectoryIfDue({ shouldStop: () => busy }).catch(error => console.error(error)), 3000);
+});
 const folderKey = name => String(name).trim().replace(/\s+/g, ' ').toLocaleLowerCase('de-CH');
 const pendingText = count => count === 1 ? '1 Datei steht noch aus.' : `${count} Dateien stehen noch aus.`;
+const directoryText = stats => stats ? `${stats.customers} Kunden, ${stats.objects} Objekte · Stand ${date(stats.at)}` : 'Noch keine Kundenliste eingelesen.';
 
-// Einstellungen: Kundenstamm wählen/aufheben, Unterordner, Stand des Exports.
+// Kleiner Auswahl-Dialog (zwei Knöpfe) als Promise.
+function choose(title, text, yes, no) {
+  return new Promise(resolve => {
+    let answer = null;
+    const dialog = appDialog(title, `<p>${escape(text)}</p>`, [
+      { label: no, action: context => { answer = false; context.close(); } },
+      { label: yes, action: context => { answer = true; context.close(); } }]);
+    dialog.dialog.addEventListener('close', () => resolve(answer));
+  });
+}
+async function folderNames(key) {
+  try { return (await serverFolders.list(key)).names ?? []; } catch { return []; }
+}
+
+// Einstellungen: Hauptordner der Kunden, Kundenliste, Unterordner, Stand des Exports.
 function bindFolderSettings() {
   const status = $('#main [data-root-status]');
   if (!status) return;
-  const pick = $('#main [data-root-pick]'), clear = $('#main [data-root-clear]'), pending = $('#main [data-folder-pending]');
+  const clear = $('#main [data-root-clear]'), pending = $('#main [data-folder-pending]'), listLine = $('#main [data-directory]');
   const refresh = async () => {
     invalidateTargets();
     const root = await rootState();
     if (!status.isConnected) return;
-    status.textContent = !root?.set ? 'Kundenstamm: nicht gewählt – Export an den Standardort auf dem iPad.'
-      : `Kundenstamm: ${root.name} · ${root.reachable ? 'erreichbar' : 'nicht erreichbar'}`;
+    status.textContent = !root?.set ? 'Hauptordner der Kunden: nicht gewählt – Export an den Standardort auf dem iPad.'
+      : `Hauptordner der Kunden: ${root.name} · ${root.reachable ? 'erreichbar' : 'nicht erreichbar'}`;
     clear.hidden = !root?.set;
+    listLine.textContent = directoryText(directoryStats(directory()));
     const { total } = await outstanding();
     if (pending.isConnected) pending.textContent = total ? pendingText(total) : 'Alle Dateien sind exportiert.';
   };
   refresh().catch(error => console.error(error));
-  pick.onclick = async () => {
-    try {
-      const answer = await serverFolders.pick('root');
-      if (answer?.cancelled) return;
-      forgetRouter();
-      await refresh();
-      catchUp(true);
-    } catch (error) { report(error); }
-  };
+  $('#main [data-root-pick]').onclick = () => pickRoot().then(refresh).catch(error => report(error));
   clear.onclick = async () => {
     try { await serverFolders.clear('root'); forgetRouter(); await refresh(); } catch (error) { report(error); }
   };
-  const input = $('#folder-sub'), error = $('#main [data-sub-error]'), saved = $('#main [data-sub-status]');
+  $('#main [data-directory-refresh]').onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    listLine.textContent = 'Kundenliste wird eingelesen …';
+    try {
+      const root = await rootState();
+      if (!root?.reachable) throw new Error('Der Hauptordner der Kunden ist nicht erreichbar.');
+      const result = await refreshDirectory();
+      listLine.textContent = directoryText(result);
+      forgetRouter();
+      catchUp(true);
+    } catch (error) { listLine.textContent = error.message || 'Die Kundenliste konnte nicht eingelesen werden.'; }
+    finally { button.disabled = false; }
+  };
+  // Unterordner: gilt fest («Elemente › Ausmass»), ändern nur auf Wunsch.
+  const change = $('#main [data-sub-change]'), box = $('#main [data-sub-box]'), input = $('#folder-sub'), error = $('#main [data-sub-error]'), shown = $('#main [data-sub-value]');
+  change.onclick = () => { box.hidden = !box.hidden; };
   $('#main [data-sub-save]').onclick = () => {
     const value = normalizeSubfolder(input.value);
-    if (value === null) { error.textContent = 'Ungültiger Unterordner. Beispiel: Elemente\\Ausmass'; error.hidden = false; saved.hidden = true; return; }
+    if (value === null) { error.textContent = 'Ungültiger Unterordner. Beispiel: Elemente\\Ausmass'; error.hidden = false; return; }
     saveSubfolder(value);
     forgetRouter();
     input.value = subfolderText(value);
+    shown.textContent = value ? subfolderText(value) : '(direkt im Objektordner)';
     error.hidden = true;
-    saved.textContent = value ? `Gespeichert: ${subfolderText(value)}` : 'Gespeichert: direkt im Objektordner.';
-    saved.hidden = false;
+    box.hidden = true;
     refresh().catch(problem => console.error(problem));
   };
 }
 
-// Export-Seite: Ziel je Projekt und was dort noch fehlt.
-async function fillExportTargets() {
-  const box = $('#main [data-export-targets]');
-  if (!box) return;
-  try {
-    const { router, counts } = await outstanding();
-    const lines = [];
-    for (const project of userProjects()) {
-      const entry = [...router.byFolder.values()].find(item => item.project.id === project.id);
-      if (!entry) continue;
-      const count = counts.get(project.id) ?? 0, label = entry.target.label;
-      if (!count && entry.target.kind === 'standard' && !entry.target.missing) continue;
-      lines.push(`${project.name}: ${label}${count ? ' · ' + pendingText(count) : ''}`);
-    }
-    if (counts.get(null)) lines.push(`Ohne Projekt: ${STANDARD.label} · ${pendingText(counts.get(null))}`);
-    if (box.isConnected) { box.replaceChildren(...lines.map(text => Object.assign(document.createElement('p'), { textContent: text }))); }
-  } catch (error) { console.error(error); }
-}
-
-// Hinweis, wenn der Kundenstamm erreichbar ist, aber kein passender Objektordner gefunden wurde.
-async function showFolderHint() {
-  if (!folderSupported) return;
-  const targets = page === 'captures' ? [captureProject()].filter(Boolean) : userProjects();
-  for (const project of targets) {
-    const target = await projectTarget(project).catch(() => STANDARD);
-    if (!target.missing) continue;
-    const hint = document.createElement('p');
-    hint.className = 'help-text folder-hint';
-    hint.append(`Kein Kundenordner «${project.name}» gefunden – Daten bleiben auf dem iPad. `);
-    const button = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: 'Kundenordner wählen' });
-    button.onclick = () => pickProjectFolder(project.id);
-    hint.append(button);
-    const anchor = page === 'captures' ? $('#main .android-title') : $(`#main [data-project-menu="${project.id}"]`)?.closest('.project-row');
-    if (anchor?.isConnected && !anchor.nextElementSibling?.classList.contains('folder-hint')) anchor.after(hint);
+// Hauptordner wählen und prüfen, ob die Ebene stimmt (nicht ein Objekt- oder Kundenordner).
+async function pickRoot() {
+  const answer = await serverFolders.pick('root');
+  if (answer?.cancelled) return;
+  const inside = await folderNames('root');
+  const wrongLevel = inside.some(name => folderKey(name) === 'elemente') || ['ausmass', 'elemente'].includes(folderKey(answer.name));
+  if (wrongLevel) {
+    const keep = await choose('Hauptordner prüfen', `«${answer.name}» sieht nicht wie der Hauptordner der Kunden aus (er enthält «Elemente» bzw. heisst so). Gemeint ist der oberste Ordner, in dem die Ordner der Kunden liegen.`, 'Trotzdem verwenden', 'Anderen Ordner wählen');
+    if (keep === false) return pickRoot();
+    if (keep === null) return;
   }
+  forgetRouter();
+  refreshDirectory().then(() => { forgetRouter(); catchUp(true); }).catch(error => console.error(error));
 }
 
+// Ausweg: Objektordner von Hand wählen (Lesezeichen project.<id>), mit Prüfung auf «Elemente».
 async function pickProjectFolder(id) {
   try {
     const answer = await serverFolders.pick(`project.${id}`);
     if (answer?.cancelled) return;
+    const inside = await folderNames(`project.${id}`);
+    if (!inside.some(name => folderKey(name) === 'elemente')) {
+      const keep = await choose('Ordner prüfen', `«${answer.name}» sieht nicht nach einem Objektordner aus (kein Ordner «Elemente» darin).`, 'Trotzdem', 'Anders wählen');
+      if (keep === false) return pickProjectFolder(id);
+      if (keep === null) { await serverFolders.clear(`project.${id}`); return; }
+    }
     forgetRouter();
-    notify(`Kundenordner «${answer.name}» verknüpft.`);
-    if (!busy && page !== 'captures') render(); else document.querySelectorAll('#main .folder-hint').forEach(hint => hint.remove());
+    notify(`Ordner «${answer.name}» verknüpft.`);
+    if (!busy) render();
     catchUp(true);
   } catch (error) { report(error); }
 }
 
-// Projekt-Menü: verknüpften Kundenordner anzeigen, wählen oder lösen.
+// Projekt-Menü: Kunde/Objekt zuordnen, Ordner von Hand wählen bzw. lösen.
 async function addFolderOptions(dialog, id) {
+  const options = dialog.find('.dialog-options'), project = userProjects().find(entry => entry.id === id);
+  const assign = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: 'Kunde und Objekt zuordnen' });
+  assign.onclick = () => { dialog.close(); openProjectDialog('assign', id); };
+  options.append(assign);
   if (!folderSupported) return;
-  const options = dialog.find('.dialog-options');
   const linked = await serverFolders.info(`project.${id}`).catch(() => null);
   if (!options?.isConnected) return;
   const line = document.createElement('p');
   line.className = 'help-text';
-  line.textContent = linked?.set ? `Kundenordner: ${linked.name}${linked.reachable ? '' : ' (nicht erreichbar)'}` : 'Kundenordner: automatisch nach Projektname';
-  const choose = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: 'Kundenordner wählen' });
-  choose.onclick = () => { dialog.close(); pickProjectFolder(id); };
-  options.append(line, choose);
+  line.textContent = linked?.set ? `Ordner von Hand: ${linked.name}${linked.reachable ? '' : ' (nicht erreichbar)'}`
+    : project?.serverPath ? `Kundenordner: ${project.serverPath.customer} › ${project.serverPath.object}` : 'Kein Kundenordner zugeordnet';
+  const manual = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: 'Ordner von Hand wählen' });
+  manual.onclick = () => { dialog.close(); pickProjectFolder(id); };
+  options.append(line, manual);
   if (linked?.set) {
     const release = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: 'Verknüpfung lösen' });
     release.onclick = async () => { dialog.close(); try { await serverFolders.clear(`project.${id}`); forgetRouter(); notify('Verknüpfung gelöst.'); if (!busy) render(); } catch (error) { report(error); } };
@@ -364,35 +384,176 @@ async function addFolderOptions(dialog, id) {
   }
 }
 
-// «Neues Projekt»: Name aus den Objektordnern des Kundenstamms übernehmen.
-async function offerObjectFolders() {
-  $('#name-form [data-object-pick]')?.remove();
-  if (!folderSupported || nameMode === 'rename-project') return;
-  const root = await rootState().catch(() => null);
-  if (!root?.reachable || !root.folders?.length || !$('#name-dialog').open) return;
-  const button = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: 'Aus Kundenordnern wählen' });
-  button.dataset.objectPick = '';
-  button.onclick = () => chooseObjectFolder(root.folders);
-  $('#entry-name').after(button);
+// «Neues Projekt», «Projekt bearbeiten», «Kunde und Objekt zuordnen»: Kunde, Strasse und Nummer, PLZ, Ort
+// mit Vorschlägen aus der Kundenliste; ein Vorschlag füllt alle Felder und merkt die genaue Zuordnung.
+function openProjectDialog(mode, id = null) {
+  if (!db || busy || !leaveEditor()) return;
+  const project = id ? userProjects().find(entry => entry.id === id) : null;
+  if (id && !project) return;
+  const values = { customer: project?.customer ?? '', street: project?.street ?? '', zip: project?.zip ?? '', city: project?.city ?? '' };
+  let chosen = project?.serverPath ?? null, typed = false;
+  const fallbackQuery = mode === 'assign' && !project?.customer ? project?.name ?? '' : '';
+  const title = mode === 'create' ? 'Neues Projekt' : mode === 'assign' ? 'Kunde und Objekt zuordnen' : 'Projekt bearbeiten';
+  const field = (key, label, extra = '') => `<div class="android-field"><label for="project-${key}">${label}</label><input id="project-${key}" data-project-field="${key}" maxlength="${key === 'zip' ? 10 : 100}" autocomplete="off" ${extra} value="${escape(values[key])}"></div>`;
+  const dialog = appDialog(title, `${field('customer', 'Kunde')}${field('street', 'Strasse und Nummer')}
+    <div class="project-place">${field('zip', 'PLZ', 'inputmode="numeric"')}${field('city', 'Ort')}</div>
+    <p class="help-text" data-project-chosen></p>
+    ${folderSupported && directory() ? '<div class="project-suggestions" data-suggestions></div>' : ''}`, []);
+  const list = dialog.find('[data-suggestions]'), chosenLine = dialog.find('[data-project-chosen]');
+  const showChosen = () => { chosenLine.textContent = chosen ? `Kundenordner: ${chosen.customer} › ${chosen.object}` : ''; };
+  const update = () => {
+    dialog.find('[data-dialog-button="save"]').disabled = !projectTitle(values);
+    showChosen();
+    if (!list) return;
+    const query = typed || !fallbackQuery ? Object.values(values).join(' ') : fallbackQuery;
+    const hits = query.trim() ? searchDirectory(query, 30) : [];
+    list.innerHTML = hits.map((hit, index) => `<button type="button" class="text-button project-suggestion" data-suggestion="${index}">${escape(hit.customer)} › ${escape(hit.object)}</button>`).join('');
+    list.querySelectorAll('[data-suggestion]').forEach(button => {
+      button.onclick = () => {
+        const hit = hits[Number(button.dataset.suggestion)];
+        Object.assign(values, { customer: hit.customer, ...splitObject(hit.object) });
+        for (const key of Object.keys(values)) dialog.find(`#project-${key}`).value = values[key];
+        chosen = { customer: hit.customer, object: hit.object };
+        update();
+      };
+    });
+  };
+  dialog.dialog.querySelectorAll('[data-project-field]').forEach(input => input.addEventListener('input', () => {
+    values[input.dataset.projectField] = input.value;
+    typed = true;
+    chosen = null; // von Hand geändert: Zuordnung wird beim Export neu gesucht
+    update();
+  }));
+  dialog.setButtons([
+    { label: 'Abbrechen', action: context => context.close() },
+    { label: mode === 'create' ? 'Anlegen' : 'Speichern', name: 'save', className: 'text-button', action: () => saveProjectDialog(dialog, mode, id, values, chosen) }]);
+  update();
 }
 
-function chooseObjectFolder(names) {
-  const used = new Set(userProjects().map(project => folderKey(project.name)));
-  const keys = names.map(folderKey);
-  const dialog = appDialog('Kundenordner wählen', `<div class="android-field"><label for="object-search">Suchen</label><input id="object-search" maxlength="100" autocomplete="off"></div>
-    <p class="help-text" data-object-count></p>
-    <div class="object-list" data-object-list>${names.map((name, index) => `<button type="button" class="text-button object-item" data-object="${index}">${escape(name)}${used.has(keys[index]) ? ' <small>(bereits Projekt)</small>' : ''}</button>`).join('')}</div>`, [closeButton('Abbrechen')]);
-  const items = [...dialog.dialog.querySelectorAll('[data-object]')], count = dialog.find('[data-object-count]');
-  const filter = () => {
-    const query = folderKey(dialog.find('#object-search').value);
-    let shown = 0;
-    items.forEach((item, index) => { const hit = !query || keys[index].includes(query); item.hidden = !hit; if (hit) shown++; });
-    count.textContent = `${shown} von ${names.length} Ordnern`;
-  };
-  dialog.find('#object-search').addEventListener('input', filter);
-  items.forEach(item => { item.onclick = () => { $('#entry-name').value = names[Number(item.dataset.object)]; dialog.close(); }; });
-  filter();
+function saveProjectDialog(dialog, mode, id, values, chosen) {
+  run(async () => {
+    const fields = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.trim()]));
+    const title = name(projectTitle(fields));
+    const key = title.toLocaleLowerCase('de-CH');
+    if (userProjects().some(project => project.id !== id && project.name.toLocaleLowerCase('de-CH') === key)) { dialog.error('Dieses Projekt gibt es bereits.'); return; }
+    const next = structuredClone(workspace);
+    let created = null, target;
+    if (mode === 'create') { created = uid(); target = { id: created, name: title, rooms: [] }; next.projects.push(target); }
+    else target = next.projects.find(project => project.id === id);
+    target.name = title;
+    for (const [field, value] of Object.entries(fields)) { if (value) target[field] = value; else delete target[field]; }
+    if (chosen) target.serverPath = { ...chosen }; else delete target.serverPath;
+    workspace = await writeWorkspace(db, next);
+    forgetRouter();
+    dialog.close();
+    const parent = page === 'projects' ? 'projects' : 'dashboard';
+    editing = false; dirty = false;
+    // Wie Android: nach «Anlegen» sofort die Aufnahmeseite des neuen Projekts.
+    if (created) { resetCapture(created, { parent }); viewer = null; sheet = null; page = 'captures'; }
+    render();
+  });
 }
+
+// Projekte mit Kunde und Adresse, aber ohne Zuordnung: bei genau einem passenden Objekt automatisch zuordnen.
+const DISMISS_KEY = 'ausmass-zuordnung-keiner';
+const dismissed = () => { try { return JSON.parse(localStorage.getItem(DISMISS_KEY) || '{}'); } catch { return {}; } };
+const addressKey = project => normalize(projectTitle(project));
+// owned: Aufruf innerhalb von run() (der Arbeitsbereich ist bereits für uns reserviert).
+async function autoAssign({ owned = false } = {}) {
+  if (!directory() || (!owned && busy)) return;
+  const found = userProjects().filter(project => !project.serverPath && project.customer && project.street).map(project => [project.id, matchProject(project).exact]).filter(([, exact]) => exact);
+  if (!found.length) return;
+  if (!owned) busy = true;
+  try {
+    const next = structuredClone(workspace);
+    for (const [id, exact] of found) { const project = next.projects.find(entry => entry.id === id); if (project && !project.serverPath) project.serverPath = exact; }
+    workspace = await writeWorkspace(db, next);
+  } finally { if (!owned) busy = false; }
+  forgetRouter();
+}
+
+// Zeile «Ziel: …» und ggf. «Kundenordner bestätigen» (Aufnahmeseite und Export-Seite).
+async function targetBlock(project, counts) {
+  const box = document.createElement('div');
+  box.className = 'help-text folder-target';
+  const target = await projectTarget(project).catch(() => STANDARD);
+  const count = counts?.get(project.id) ?? 0;
+  const where = target.kind !== 'standard' ? target.label
+    : project.serverPath ? `iPad (Kundenordner ${project.serverPath.customer} › ${project.serverPath.object} nicht erreichbar)` : 'iPad (kein Kundenordner zugeordnet)';
+  box.append(Object.assign(document.createElement('p'), { textContent: `Ziel: ${where}${count ? ' · ' + (count === 1 ? '1 Datei steht aus' : `${count} Dateien stehen aus`) : ''}` }));
+  if (!project.serverPath && project.customer && !target.key && dismissed()[project.id] !== addressKey(project)) {
+    const { similar } = matchProject(project);
+    if (similar.length) {
+      const confirm = document.createElement('p');
+      confirm.append('Kundenordner bestätigen: ');
+      for (const entry of similar) {
+        const button = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: `${entry.customer} › ${entry.object}` });
+        button.onclick = () => assignServerPath(project.id, entry);
+        confirm.append(button);
+      }
+      const none = Object.assign(document.createElement('button'), { type: 'button', className: 'text-button', textContent: 'Keiner davon' });
+      none.onclick = () => {
+        const map = dismissed(); map[project.id] = addressKey(project);
+        try { localStorage.setItem(DISMISS_KEY, JSON.stringify(map)); } catch { /* unkritisch */ }
+        confirm.remove();
+      };
+      confirm.append(none);
+      box.append(confirm);
+    }
+  }
+  return box;
+}
+function assignServerPath(id, path) {
+  run(async () => {
+    const next = structuredClone(workspace);
+    next.projects.find(project => project.id === id).serverPath = { customer: path.customer, object: path.object };
+    workspace = await writeWorkspace(db, next);
+    forgetRouter();
+    notify(`Kundenordner «${path.customer} › ${path.object}» zugeordnet.`);
+    catchUp(true);
+  }).then(render);
+}
+
+// Aufnahmeseite: Zielzeile unter dem Titel (wird ohne Neuzeichnen eingefügt).
+async function showFolderHint() {
+  if (!folderSupported || page !== 'captures') return;
+  const project = captureProject();
+  if (!project) return;
+  for (let i = 0; busy && i < 50; i++) await new Promise(resolve => setTimeout(resolve, 100)); // z. B. nach «Anlegen» (render in run)
+  await autoAssign().catch(error => console.error(error));
+  const current = captureProject() ?? project; // nach einer automatischen Zuordnung der neue Stand
+  const { counts } = await outstanding().catch(() => ({ counts: new Map() }));
+  const block = await targetBlock(current, counts);
+  const anchor = $('#main .android-title');
+  if (anchor?.isConnected && page === 'captures' && captureProject()?.id === project.id) { $('#main .folder-target')?.remove(); anchor.after(block); }
+}
+
+// Export-Seite: Ziel je Projekt und was dort noch aussteht.
+async function fillExportTargets() {
+  const box = $('#main [data-export-targets]');
+  if (!box) return;
+  try {
+    for (let i = 0; busy && i < 50; i++) await new Promise(resolve => setTimeout(resolve, 100));
+    await autoAssign();
+    const { counts } = await outstanding();
+    const blocks = [];
+    for (const project of userProjects()) {
+      if (!project.rooms.some(room => room.photoIds.length) && !counts.get(project.id)) continue;
+      const block = await targetBlock(project, counts);
+      block.firstChild.textContent = `${project.name}: ${block.firstChild.textContent}`;
+      blocks.push(block);
+    }
+    if (counts.get(null)) blocks.push(Object.assign(document.createElement('p'), { textContent: `Ohne Projekt: ${STANDARD.label} · ${pendingText(counts.get(null))}` }));
+    if (box.isConnected) box.replaceChildren(...blocks);
+  } catch (error) { console.error(error); }
+}
+
+// Solange die App sichtbar ist und etwas aussteht, jede Minute prüfen, ob der Kundenordner erreichbar geworden ist.
+const TRANSFER_CHECK_MS = 60000;
+setInterval(async () => {
+  if (!folderSupported || busy || catchingUp || document.visibilityState !== 'visible' || !db) return;
+  try { const { total } = await outstanding(); if (total) catchUp(true); } catch (error) { console.error(error); }
+}, TRANSFER_CHECK_MS);
 // Büro-Server-Adresse: nur beim Tippen auf «Speichern» prüfen und ablegen (kein Neuzeichnen beim Tippen).
 function bindServerSettings() {
   const input = $('#server-address'), error = $('#main [data-server-error]'), status = $('#main [data-server-status]'), connect = $('#main [data-server-connect]');
@@ -669,7 +830,7 @@ function buildViews(room) {
   if (page === 'dashboard') return { dashboard: dashboardSummary() };
   if (page === 'theta') return { theta: { status: thetaStatus, camera: theta.state === 'connected' ? theta.camera : null, native: !!directExport } };
   if (page === 'export') return { exportPage: { status: exportStatus, direct: !!directExport, folders: folderSupported, backLabel: exportParent === 'captures' ? 'Aufnahmen' : exportParent === 'projects' ? 'Projekte' : 'Dashboard' } };
-  if (page === 'settings') return { settings: { version: VERSION, build: BUILD, native: !!directExport, diagnose: diagnoseWanted(), offline: offlineStatus, update: !!waitingWorker, server: officeServer(), folders: folderSupported ? { sub: subfolderText(subfolder()) } : null } };
+  if (page === 'settings') return { settings: { version: VERSION, build: BUILD, native: !!directExport, diagnose: diagnoseWanted(), offline: offlineStatus, update: !!waitingWorker, server: officeServer(), folders: folderSupported ? { sub: subfolderText(subfolder()), subLabel: subfolder().split('/').filter(Boolean).join(' › ') || 'Objektordner', directory: directoryText(directoryStats(directory())) } : null } };
   if (page === 'projects') {
     const trashed = trashedSet(), detached = workspace.projects.find(project => project.id === detachedId);
     const names = [...new Set((detached?.rooms ?? []).filter(entry => entry.photoIds.some(id => !trashed.has(id))).map(entry => entry.name))]
@@ -1091,6 +1252,8 @@ function bindProjects() {
 
 // Projekt anlegen bzw. bearbeiten wie Android: «Firma und Strasse», höchstens 100 Zeichen, ohne Platzhalter.
 function openName(mode) {
+  // Projekte: Kunde, Strasse und Nummer, PLZ, Ort (ältere Projekte ohne diese Angaben behalten den einfachen Namen).
+  if (mode === 'rename-project' ? userProjects().find(p => p.id === projectBeingEdited)?.customer : mode === 'project') { openProjectDialog(mode === 'project' ? 'create' : 'edit', mode === 'project' ? null : projectBeingEdited); return; }
   if (!db || busy || !leaveEditor()) return;
   nameMode = mode;
   const renamingProject = mode === 'rename-project';
@@ -1103,7 +1266,6 @@ function openName(mode) {
   $('#name-error').textContent = '';
   $('#name-dialog').showModal();
   $('#entry-name').focus();
-  offerObjectFolders();
 }
 
 $('#name-form').onsubmit = event => {
@@ -1618,6 +1780,7 @@ function exportDirect() {
   const line = $('#main [data-export-status]');
   if (line) { line.textContent = exportStatus; line.hidden = false; }
   run(async () => {
+    await autoAssign({ owned: true }).catch(error => console.error(error));
     const result = await exportRun();
     exportStatus = `Export abgeschlossen: ${result.exported} Bilder neu · ${result.skipped} bereits exportiert · ${result.failed} Fehler · Ziel: ${result.targets}`
       + (result.fellBack ? '\nKundenordner nicht erreichbar – auf dem iPad gespeichert.' : '');
@@ -1631,6 +1794,7 @@ async function exportRun({ serverOnly = false, shouldStop = () => false } = {}) 
   const pending = [], known = new Set(workspace.exportHistory), current = new Set();
   const router = await currentRouter(true), options = { router, ...(serverOnly ? { fallback: false } : {}) }, involved = new Set();
   const plan = planExport(workspace, photoEntries({}).concat(photoEntries({ trash: true })).map(entry => entry.id));
+  const delivered = new Map(); // Ziel (Kunde › Objekt) → Anzahl übertragener Dateien
   const touched = new Set(); // Projekte mit neuen Dateien (deren Messdaten werden beim Nachtragen mitgeschrieben)
   const send = async (path, key, write) => {
     const intended = router.resolve(path), wanted = targetKey(key, intended);
@@ -1643,6 +1807,7 @@ async function exportRun({ serverOnly = false, shouldStop = () => false } = {}) 
       if (intended.kind !== 'standard' && used.kind === 'standard') fellBack = true;
       pending.push(targetKey(key, used));
       touched.add(router.projectOf(path)?.id);
+      if (used.kind !== 'standard') delivered.set(used.short ?? used.label, (delivered.get(used.short ?? used.label) ?? 0) + 1);
       written++;
       return 'written';
     } catch (error) { console.error(error); failed++; if (serverOnly) stopped = true; return 'failed'; }
@@ -1667,7 +1832,7 @@ async function exportRun({ serverOnly = false, shouldStop = () => false } = {}) 
     for (const job of jobs) current.add(job.key);
     try { await rememberExports(pending, current); } catch (error) { console.error(error); failed++; }
   }
-  return { exported, skipped, failed, written, stopped, fellBack, targets: [...involved].join('; ') || STANDARD.label };
+  return { exported, skipped, failed, written, stopped, fellBack, delivered, targets: [...involved].join('; ') || STANDARD.label };
 }
 
 // Was am jeweiligen Ziel noch fehlt (Originale und PDF-Pläne), je Projekt.
@@ -1692,10 +1857,12 @@ async function catchUp(force = false) {
   catchUpAt = Date.now();
   catchingUp = true;
   try {
+    await autoAssign();
     const router = await currentRouter(true);
     if (![...router.byFolder.values()].some(entry => entry.target.kind !== 'standard')) return;
     const result = await exportRun({ serverOnly: true, shouldStop: () => busy || document.visibilityState === 'hidden' });
-    if (result.written) notify(result.written === 1 ? '1 Datei in den Kundenordner nachgetragen.' : `${result.written} Dateien in den Kundenordner nachgetragen.`);
+    const total = [...result.delivered.values()].reduce((sum, n) => sum + n, 0);
+    if (total) notify(`${total === 1 ? '1 Datei' : `${total} Dateien`} nach ${[...result.delivered.keys()].map(label => `«${label}»`).join(', ')} übertragen.`);
     if (result.stopped) catchUpAt = 0; // abgebrochen: beim nächsten Anlass weiter
   } catch (error) { console.error(error); }
   finally { catchingUp = false; }
